@@ -48,6 +48,8 @@ pub struct Config {
     pub warm_idle: f32,
     /// Keep a copy in system memory for fast reloading.
     pub keep_warm: bool,
+    /// Megabytes of system memory for recently used rows of each on-disk lookup table.
+    pub table_cache_mb: usize,
     /// Keep layer inputs in floating point. Slower prompts, no rounding.
     pub exact: bool,
 }
@@ -65,6 +67,7 @@ impl Default for Config {
             hot_idle: 60.0,
             warm_idle: 600.0,
             keep_warm: true,
+            table_cache_mb: 64,
             exact: false,
         }
     }
@@ -979,7 +982,14 @@ impl Worker {
                     return Ok(None);
                 }
                 let precision = if c.exact { Precision::Exact } else { Precision::Fast };
-                let opt = Options { seqs: c.seqs, ctx: c.ctx, batch: c.batch, precision, ..Default::default() };
+                let opt = Options {
+                    seqs: c.seqs,
+                    ctx: c.ctx,
+                    batch: c.batch,
+                    precision,
+                    table_cache: c.table_cache_mb << 20,
+                    ..Default::default()
+                };
                 let store = out.store.as_ref().unwrap();
                 Ok(Some(Box::new(GpuModel::load(&gpu, (*prepared.plan).clone(), store, opt)?)))
             })();
@@ -1127,7 +1137,7 @@ impl Worker {
                 .filter(|&i| !m.slots[i].busy)
                 .min_by_key(|&i| (!m.slots[i].tokens.is_empty(), m.slots[i].used))
                 .unwrap();
-            let hot = m.hot.as_ref().unwrap();
+            let hot = m.hot.as_mut().unwrap();
             let (slot, cached) = match (best, baked) {
                 // Restoring costs a copy from system memory, so it has to save something.
                 (b, Some((n, p))) if n > b.0 => match p.data().and_then(|d| {
@@ -1220,7 +1230,22 @@ impl Worker {
                 logits: logits && p == last,
             }));
         }
-        let mut rows = m.hot.as_mut().unwrap().forward(&batch, loops)?.into_iter();
+        // Prompts that need more steps after this one.
+        let mut next = vec![];
+        for &(i, n) in &share {
+            let a = &m.active[i];
+            let from = a.done + n;
+            let upto = a.job.tokens.len().min(from + config.batch - next.len().min(config.batch));
+            next.extend((from..upto).map(|p| Token {
+                id: a.job.tokens[p],
+                seq: a.slot as u32,
+                pos: p as u32,
+                logits: false,
+            }));
+        }
+        let hot = m.hot.as_mut().unwrap();
+        hot.expect(&next);
+        let mut rows = hot.forward(&batch, loops)?.into_iter();
 
         let mut ended = vec![];
         let mut picking = vec![None; m.active.len()];

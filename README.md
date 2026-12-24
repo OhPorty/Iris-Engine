@@ -5,12 +5,13 @@ cloud), so it never competes with your game for VRAM or frame time.
 
 - **Any Vulkan 1.3 GPU.** Fast paths for GPUs with matrix hardware, a fallback for the rest.
 - **Loads on demand.** A model loads when your game opens a feature and unloads when nobody needs it.
+- **Tables on disk.** Engram tables are read straight from the SSD and take no VRAM or RAM.
 - **Baked prompts.** Process a character's backstory once; every later request skips it, even after a restart.
 - **Structured output.** Replies held to a JSON Schema, a list of choices, a regex or a grammar, unless cut off by a limit.
 - **Many players at once.** Requests share each GPU step, with priorities, deadlines and cancellation.
 
-**Status: early.** Dense and looped transformers work. MoE and Engram tables are designed but not built. It has only
-been tested on an NVIDIA RTX 2060 and an Intel UHD 630, and not yet with a real model's quality measured. See
+**Status: early.** Dense, mixture-of-experts, Engram and looped transformers work. It has only been tested on an NVIDIA RTX
+2060 and an Intel UHD 630, with random weights: no real model has been run yet, so output quality is unproven. See
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Try it
@@ -45,7 +46,8 @@ Iris source: <path to this repository>
 Read these first, in the Iris repository:
 - ARCHITECTURE.md, the sections "Models" and "Correctness"
 - crates/iris-model/src/lib.rs and blocks.rs: every operation available
-- crates/iris-testkit/src/lib.rs: ExampleDecoder is a complete adapter to copy from
+- crates/iris-testkit/src/lib.rs: ExampleDecoder is a complete adapter to copy from; ExampleMoe and ExampleEngram show
+  experts and on-disk tables
 - tools/make_reference.py: how a reference test is made without downloading weights
 
 Rules:
@@ -79,10 +81,11 @@ Steps:
        cargo run --release -- serve
 ````
 
-What an adapter can use today: rotary attention with shared key/value heads, RMS norm, linear layers, biases, gated or
-plain feed-forward layers, SiLU, GELU and ReLU, scaling, tied embeddings, and looped blocks. Matrix input widths must be
-multiples of 32 and head sizes multiples of 8. Not available yet: MoE, Engram tables, linear attention, sliding windows,
-convolutions, and vision or audio input.
+What an adapter can use today: rotary attention with shared key/value heads and optional query/key normalization, RMS norm,
+linear layers, biases, gated or plain feed-forward layers, mixture of experts, on-disk n-gram tables (Engram), causal
+depthwise convolutions, gating, common activations, scaling, tied embeddings, and looped blocks. Matrix input widths must be
+multiples of 32 and head sizes multiples of 8. Not available yet: linear attention, sliding windows, layer norm, and vision or
+audio input.
 
 ## Run a server
 

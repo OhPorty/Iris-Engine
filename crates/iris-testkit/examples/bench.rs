@@ -5,7 +5,11 @@ use anyhow::Result;
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
 use iris_model::{Moe, PlanBuilder, Score, Token, Unary, blocks};
 use iris_store::{Format, Store};
+use iris_testkit::NgramPicker;
 use std::time::Instant;
+
+/// An 8.7 GB table.
+const TABLE_ROWS: usize = 64_000_000;
 
 fn main() -> Result<()> {
     let q4 = std::env::args().any(|a| a == "q4");
@@ -13,8 +17,17 @@ fn main() -> Result<()> {
     let mut x = b.embed("embed", 2048);
     let a =
         blocks::RotaryAttention { heads: 32, kv_heads: 8, head_dim: 64, theta: 1e6, qkv_bias: false, qk_norm: None };
+    let engram = std::env::args().any(|a| a == "engram");
     let moe = std::env::args().any(|a| a == "moe");
     for i in 0..if moe { 16 } else { 32 } {
+        if engram && i == 2 {
+            // Sized like published models: 16 rows of 128 values per token, read by the third layer.
+            let sizes = vec![TABLE_ROWS as i64 / 16 - 1; 16];
+            let multipliers = vec![0x5DEECE66D | 1, 0x27BB2EE687B0B0FD, 0x369DEA0F31A53F85];
+            let picker = NgramPicker { multipliers, sizes, heads: 8, boundary: 0 };
+            let y = iris_testkit::engram(&mut b, x, 1, TABLE_ROWS, 128, picker, 1e-5);
+            x = b.add(x, y);
+        }
         let h = b.rms_norm(x, &format!("{i}.n1"), 1e-5);
         let h = blocks::rotary_attention(&mut b, h, &format!("{i}.attn"), &a);
         x = b.add(x, h);
@@ -35,8 +48,16 @@ fn main() -> Result<()> {
     let params: usize = plan.tensors.iter().map(|t| t.rows * t.cols).sum();
 
     let format = if q4 { Format::Q4 } else { Format::Q8 };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../target/bench-{}{format:?}.iris", if moe { "moe-" } else { "" }));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../target/bench-{}{format:?}.iris",
+        if moe {
+            "moe-"
+        } else if engram {
+            "engram-"
+        } else {
+            ""
+        }
+    ));
     if Store::open(&path).is_err() {
         println!("writing random weights...");
         iris_testkit::random_weights(&plan, &path, format, 1)?;
@@ -78,6 +99,30 @@ fn main() -> Result<()> {
             for (k, (n, s)) in m.profile() {
                 println!("  {k:<12}{n:>6} runs {:>9.2} ms", s * 1e3);
             }
+        }
+    }
+    for (hits, misses) in m.table_stats() {
+        println!("table rows: {hits} from memory, {misses} from disk");
+    }
+    if engram {
+        // How long the reads take by themselves.
+        let mut t = store.table("ple.table", 0)?;
+        let mut rng = iris_testkit::Rng(9);
+        for tokens in [1, 16, 256] {
+            let mut out = vec![0; tokens * 16 * t.row_bytes()];
+            let mut times: Vec<_> = (0..200)
+                .map(|_| {
+                    let rows: Vec<_> = (0..tokens * 16).map(|_| rng.below(TABLE_ROWS) as u64).collect();
+                    let start = Instant::now();
+                    t.read(&rows, &mut out).unwrap();
+                    start.elapsed().as_secs_f32() * 1e3
+                })
+                .collect();
+            times.sort_by(f32::total_cmp);
+            println!(
+                "reading {tokens} tokens' rows: median {:.2} ms, 99th percentile {:.2} ms",
+                times[100], times[198]
+            );
         }
     }
     let start = Instant::now();

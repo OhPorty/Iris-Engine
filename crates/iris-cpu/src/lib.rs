@@ -1,7 +1,7 @@
 //! Reference backend: plain loops, 32-bit floats, one buffer per value. Used to check the GPU.
 use anyhow::{Result, ensure};
 use iris_model::{Attention, Binary, Moe, Op, Plan, Score, TensorKind, Token, Unary};
-use iris_store::{Store, dequantize};
+use iris_store::{Format, Store, dequantize};
 
 pub struct CpuModel {
     plan: Plan,
@@ -9,6 +9,8 @@ pub struct CpuModel {
     ctx: usize,
     /// Keys and values by state copy: [sequence][position][kv width].
     kv: Vec<Vec<(Vec<f32>, Vec<f32>)>>,
+    /// Token ids by sequence, for lookup tables.
+    history: Vec<Vec<u32>>,
 }
 
 impl CpuModel {
@@ -17,11 +19,12 @@ impl CpuModel {
         for t in &plan.tensors {
             let e = store.get(&t.name)?;
             ensure!((e.rows, e.cols) == (t.rows, t.cols), "{} has the wrong shape", t.name);
-            ensure!(
-                (e.format == iris_store::Format::F32) == (t.kind == TensorKind::Vector),
-                "{} has the wrong format",
-                t.name
-            );
+            let fits = match t.kind {
+                TensorKind::Vector => e.format == Format::F32,
+                TensorKind::Table => e.format == Format::Rows,
+                TensorKind::Matrix => matches!(e.format, Format::Q8 | Format::Q4),
+            };
+            ensure!(fits, "{} has the wrong format", t.name);
             tensors.push(dequantize(&store.read(e)?, t.rows, t.cols, e.format));
         }
         let kv = plan
@@ -32,17 +35,57 @@ impl CpuModel {
                 (0..s.copies).map(|_| (vec![0.0; n], vec![0.0; n])).collect()
             })
             .collect();
-        Ok(CpuModel { plan, tensors, ctx, kv })
+        Ok(CpuModel { plan, tensors, ctx, kv, history: vec![vec![0; ctx]; seqs] })
     }
 
     /// Processes a batch and returns logits for each token that asked for them, in order.
     pub fn forward(&mut self, batch: &[Token], loops: Option<usize>) -> Result<Vec<Vec<f32>>> {
-        let CpuModel { plan, tensors, ctx, kv } = self;
+        let CpuModel { plan, tensors, ctx, kv, history } = self;
+        for t in batch {
+            history[t.seq as usize][t.pos as usize] = t.id;
+        }
         let mut vals: Vec<Vec<f32>> = vec![vec![]; plan.widths.len()];
         for s in &plan.sections {
             for pass in 0..s.loops.resolve(loops)? {
                 for op in &plan.ops[s.ops.clone()] {
                     let out = match op {
+                        Op::Lookup { lookup, .. } => {
+                            let l = &plan.lookups[*lookup];
+                            let mut rows = vec![];
+                            batch.iter().for_each(|t| l.rows(&history[t.seq as usize], t.pos as usize, &mut rows));
+                            let w = plan.tensors[l.table.0].cols;
+                            rows.iter().flat_map(|&r| tensors[l.table.0][r as usize * w..][..w].to_vec()).collect()
+                        }
+                        Op::GroupDot { a, b, out } => {
+                            let g = plan.widths[a.0] / plan.widths[out.0];
+                            let dot = |(a, b): (&[f32], &[f32])| a.iter().zip(b).map(|(a, b)| a * b).sum();
+                            vals[a.0].chunks_exact(g).zip(vals[b.0].chunks_exact(g)).map(dot).collect()
+                        }
+                        Op::Spread { gates, x, .. } => vals[gates.0]
+                            .chunks_exact(plan.widths[gates.0])
+                            .zip(vals[x.0].chunks_exact(plan.widths[x.0]))
+                            .flat_map(|(g, x)| g.iter().flat_map(|g| x.iter().map(move |x| g * x)).collect::<Vec<_>>())
+                            .collect(),
+                        Op::Conv { x, kernel, dilation, state, .. } => {
+                            let (w, k) = (plan.widths[x.0], &plan.tensors[kernel.0]);
+                            let cache = &mut kv[*state][pass].0;
+                            let at = |t: &Token, back: usize| (t.seq as usize * *ctx + t.pos as usize - back) * w;
+                            for (t, x) in batch.iter().zip(vals[x.0].chunks_exact(w)) {
+                                cache[at(t, 0)..][..w].copy_from_slice(x);
+                            }
+                            let mut y = vec![0.0; batch.len() * w];
+                            for (t, y) in batch.iter().zip(y.chunks_exact_mut(w)) {
+                                for j in 0..k.cols {
+                                    let back = (k.cols - 1 - j) * dilation;
+                                    if back <= t.pos as usize {
+                                        let from = &cache[at(t, back)..][..w];
+                                        let kernel = tensors[kernel.0].iter().skip(j).step_by(k.cols);
+                                        y.iter_mut().zip(from).zip(kernel).for_each(|((y, x), k)| *y += x * k);
+                                    }
+                                }
+                            }
+                            y
+                        }
                         Op::Embed { table, .. } => {
                             let w = plan.tensors[table.0].cols;
                             batch.iter().flat_map(|t| tensors[table.0][t.id as usize * w..][..w].to_vec()).collect()
@@ -194,12 +237,16 @@ fn unary(f: Unary, x: f32) -> f32 {
         Unary::Gelu => 0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2)),
         Unary::GeluTanh => 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh()),
         Unary::Relu => x.max(0.0),
+        Unary::Sigmoid => 1.0 / (1.0 + (-x).exp()),
+        Unary::Tanh => x.tanh(),
+        Unary::SignedSqrt if x == 0.0 => 0.0,
+        Unary::SignedSqrt => x.abs().max(1e-6).sqrt().copysign(x),
     }
 }
 
 /// Abramowitz and Stegun 7.1.26; accurate to 1.5e-7.
 fn erf(x: f32) -> f32 {
     let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
-    let p = t * (0.254_829_59 + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152 + t * 1.061_405_4))));
+    let p = t * (0.254_829_6 + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152 + t * 1.061_405_4))));
     (1.0 - p * (-x * x).exp()).copysign(x)
 }

@@ -2,7 +2,9 @@ use iris_cpu::CpuModel;
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
 use iris_model::{Adapter, Attention, Loops, Moe, Plan, PlanBuilder, Score, TensorKind, Token, Unary, blocks};
 use iris_store::{Format, SafeTensors, Store, Writer, quantize};
-use iris_testkit::{ExampleDecoder, ExampleMoe, Report, conformance, difference, on_gpu, random_weights};
+use iris_testkit::{
+    ExampleDecoder, ExampleEngram, ExampleMoe, NgramPicker, Report, conformance, difference, on_gpu, random_weights,
+};
 use serde_json::Value as Json;
 use std::{path::PathBuf, sync::Arc};
 
@@ -35,7 +37,11 @@ fn check_reference(name: &str, adapter: &dyn Adapter) {
     let plan = adapter.plan(&want["config"]).unwrap();
     let src = SafeTensors::open(&[dir.join(format!("{name}.safetensors"))]).unwrap();
     let file = Temp::new(name);
-    let format = |k| if k == TensorKind::Vector { Format::F32 } else { Format::Q8 };
+    let format = |k| match k {
+        TensorKind::Vector => Format::F32,
+        TensorKind::Table => Format::Rows,
+        TensorKind::Matrix => Format::Q8,
+    };
     let list: Vec<_> = plan.tensors.iter().map(|t| (t.name.clone(), format(t.kind), t.rows, t.cols)).collect();
     let mut w = Writer::create(&file.0, want["config"].clone(), &list, &[]).unwrap();
     for t in &plan.tensors {
@@ -82,6 +88,40 @@ fn dense_matches_hugging_face() {
 fn moe_matches_hugging_face() {
     on_gpu(|| {
         check_reference("moe", &ExampleMoe);
+    })
+}
+
+#[test]
+fn engram_matches_hugging_face() {
+    on_gpu(|| check_reference("engram", &ExampleEngram))
+}
+
+/// Several streams, a table read inside a loop, rows that cross pages, and no row cache.
+#[test]
+fn engram_agrees() {
+    on_gpu(|| {
+        let picker = || NgramPicker {
+            multipliers: vec![0x5DEECE66D | 1, 0x27BB2EE687B0B0FD, 0x369DEA0F31A53F85],
+            sizes: vec![1009, 1013, 1019, 1021, 1031, 1033],
+            heads: 3,
+            boundary: 7,
+        };
+        for loops in [None, Some(2)] {
+            let mut b = PlanBuilder::new(200);
+            let x = b.embed("embed", 128);
+            let body = |b: &mut PlanBuilder, x| {
+                let y = iris_testkit::engram(b, x, 2, 6144, 96, picker(), 1e-6);
+                let x = b.add(x, y);
+                b.rms_norm(x, "norm", 1e-6)
+            };
+            let x = match loops {
+                Some(_) => b.repeat(Loops { min: 1, max: 3, default: 1 }, x, body),
+                None => body(&mut b, x),
+            };
+            let x = b.outputs(x);
+            let logits = b.linear(x, "embed", 200);
+            check("engram", &b.finish(logits).unwrap(), loops);
+        }
     })
 }
 

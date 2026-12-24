@@ -825,6 +825,7 @@ dependencies = [
  "iris-gpu",
  "iris-model",
  "iris-store",
+ "serde",
  "serde_json",
 ]
 

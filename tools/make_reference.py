@@ -8,9 +8,11 @@ weights and logits. Nothing is downloaded. Needs torch and transformers.
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from safetensors.torch import save_file
+from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextPLELayer
 from transformers import LlamaConfig, LlamaForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 out = Path(sys.argv[1])
@@ -71,3 +73,56 @@ moe = Qwen3MoeConfig(
 )
 save("moe", Qwen3MoeForCausalLM(moe),
      KEYS + ["moe_intermediate_size", "num_experts", "num_experts_per_tok", "norm_topk_prob"], split_experts)
+
+
+class Engram(torch.nn.Module):
+    """A published n-gram memory layer between an embedding and an output layer."""
+
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.embed = torch.nn.Embedding(config.vocab_size, config.hidden_size)
+        self.ple = Qwen4ExpTextPLELayer(config, 0, 0)
+        self.head = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+    def forward(self, ids):
+        x = self.embed(ids)
+        return SimpleNamespace(logits=self.head(x + self.ple(x, ids, None)))
+
+
+def save_engram():
+    config = SimpleNamespace(
+        vocab_size=256, hidden_size=64, hc_count=1, rms_norm_eps=1e-5, seed=1234, eos_token_id=3, ngram_size=3,
+        heads_per_ngram=4, ngram_vocab_size_base=500, make_ngram_vocab_size_divisible_by=128, ple_embed_dim=256,
+        ple_conv_kernel_size=4,
+    )
+    model = Engram(config).float().eval()
+    table = model.ple.ple_embedding
+    config.table_rows, config.table_cols = table.ngram_embedding.weight.shape
+    config.ngram = dict(
+        multipliers=table.layer_multipliers.tolist(), sizes=table.head_vocab_sizes, heads=config.heads_per_ngram,
+        boundary=config.eos_token_id,
+    )
+    keys = ["vocab_size", "hidden_size", "rms_norm_eps", "table_rows", "table_cols", "ngram"]
+    fixed = {n: b.clone() for n, b in model.named_buffers()}
+    state = {n: on_grid(p) if p.dim() == 2 else torch.randn_like(p) * 0.2 for n, p in model.named_parameters()}
+    model.load_state_dict(state | fixed)
+    # An end-of-text token in the middle checks that n-grams stop there.
+    tokens = torch.randint(4, 256, (1, 40))
+    tokens[0, 17] = 3
+    with torch.no_grad():
+        logits = model(tokens).logits[0]
+    saved = {}
+    for n, p in state.items():
+        n = n.replace("ple.ple_embedding.ngram_embedding.weight", "ple.table")
+        n = {"embed.weight": "embed", "head.weight": "head"}.get(n, n)
+        # This family stores norm scales minus one.
+        saved[n] = (p + 1 if ".norm_" in n else p.squeeze(1) if "conv1d" in n else p).contiguous().clone()
+    save_file(saved, out / "engram.safetensors")
+    rows = [[round(v, 6) for v in r] for r in logits.tolist()]
+    text = json.dumps({"config": {k: getattr(config, k) for k in keys}, "tokens": tokens[0].tolist(), "logits": rows})
+    (out / "engram.json").write_text(text)
+    print("engram logit range", logits.min().item(), logits.max().item(), "table", config.table_rows, config.table_cols)
+
+
+save_engram()

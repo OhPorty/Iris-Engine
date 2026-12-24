@@ -5,8 +5,8 @@ machine from the game (LAN in development, cloud in production), so it never com
 game for VRAM or frame time. The Unreal plugin will live in its own repository and talk to Iris
 over the network protocol described here.
 
-Status: dense and looped models work end to end, from a network request to generated text. MoE, Engram and linear
-attention are designed but not built. `spikes/vulkan-kernels` is the original kernel test.
+Status: dense, mixture-of-experts, Engram and looped models work end to end, from a network request to generated
+text. Linear attention and sliding windows are not built. No real model has been run yet. `spikes/vulkan-kernels` is the original kernel test.
 
 ## Decisions
 
@@ -26,7 +26,7 @@ attention are designed but not built. `spikes/vulkan-kernels` is the original ke
 iris-server    working   HTTP and WebSocket, access token, command line
 iris-runtime   working   model lifecycle, scheduler, prompt cache, constrained decoding, converter
 iris-model     working   adapter API, block library, plan builder
-iris-store     working   .iris files, quantization, safetensors reading; Engram reads planned
+iris-store     working   .iris files, quantization, safetensors reading, on-disk lookup tables
 iris-gpu       working   Vulkan device, memory, kernels, executor
 iris-cpu       working   reference backend
 iris-testkit   working   conformance tests and benchmark
@@ -56,7 +56,7 @@ fn build(cfg: &Config, b: &mut PlanBuilder) {
 }
 ```
 
-Blocks expand into about ten simple operations (`Op`), which are all a backend has to implement. Values that are
+Blocks expand into about 15 simple operations (`Op`), which are all a backend has to implement. Values that are
 never needed at the same time share a buffer. The commands for each batch shape are recorded once and replayed, so
 a decode step costs the CPU almost nothing. A `CustomBlock` trait for layers the library doesn't have is planned.
 
@@ -82,15 +82,22 @@ stores whole snapshots at chosen points rather than slicing KV.
 
 **Dense.** Fused kernels, memory planned at load, no allocation per token.
 
-**MoE.** Tokens in a batch are grouped by expert so each active expert runs once. Cold experts can
-stay in system RAM, with usage counters deciding which ones stay in VRAM.
+**MoE.** Routing happens entirely on the GPU, with no round trip to the CPU. Each token's best experts are picked, the
+(token, expert) pairs are grouped by expert, and each group is padded to 16 so it fits the matrix kernels. The GPU then
+sizes its own dispatches, so only experts that were chosen do any work. Router scores are always computed without rounding,
+because a small error there can pick a different expert. All experts must fit in VRAM; keeping cold ones in system RAM is
+planned.
 
-**Engram.** Row numbers depend only on input tokens, so reads are issued before the forward pass.
-Reads bypass the OS page cache (`io_uring` with direct I/O on Linux). Each table has a deadline,
-which is the time until its layer runs. Tables that miss it get a share of a small, capped row
-cache. Published measurements on DeepSeek-V4.1 with 128 sessions gave layer 14 about 9.3 ms, enough
-for an uncached 2-4 ms read, but layer 1 only 0.3 ms [1]. Tokens forced by constrained decoding are
-known early, so their rows can be fetched early too.
+**Engram.** Tables stay on the SSD and are read row by row with direct I/O, so they use neither VRAM nor the OS cache.
+
+- The adapter supplies a `RowPicker`: recent token ids in, row numbers out. Every model family hashes differently, and this
+  is ordinary Rust code. The rest of the layer is built from normal operations.
+- Work before the table's layer starts at once. The GPU itself waits, at that layer, for a signal that the rows are there.
+- The rest of a prompt is known in advance, so its rows are fetched while the GPU works on the part before.
+- Recently used rows are kept in system RAM, 64 MB per table by default (`table_cache_mb`).
+
+Published measurements explain why the layer matters: with 128 sessions on DeepSeek-V4.1, layer 14 had about 9.3 ms before
+it needed its rows, enough for an uncached 2-4 ms read, but layer 1 had only 0.3 ms [1].
 
 **Looping.** Loop count is a request setting and part of every cache key. KV is kept per loop by
 default. An adapter may opt in to keeping only the last loop's KV while decoding: with Ouro this
@@ -123,8 +130,9 @@ a copy from one still running, or a **baked prompt** from disk. Baked prompts ar
 **Constrained decoding** uses `llguidance`. Tokens the format dictates are added without sampling and processed together with
 the next step.
 
-The engine thread also has to be the one that opens and closes the GPU: NVIDIA's driver can deadlock if a device is closed
-while a thread that used it is still exiting.
+Two NVIDIA driver problems shape the threading. It can deadlock when a thread that used the GPU exits while another opens or
+closes it, so only the engine thread and one permanent loader thread touch the GPU. And it stops listing its GPUs after a few
+dozen reloads, so Vulkan is initialized once per process.
 
 ## Network
 
@@ -181,6 +189,20 @@ LFM3-1.7B Q8_0 on Apollo ran at 114 decode and 5,050 prefill on this GPU. It is 
 a guide, not a benchmark. Next speed work: fewer waits between small kernels in decode, which matter most at 4 bits,
 and larger prefill batches.
 
+**MoE:** `bench q8 moe`, 16 layers of 32 experts with 4 per token, 3.52 billion random weights: 139 tokens/s decode, 4,100
+tokens/s prefill, 779 tokens/s for 16 sequences.
+
+**Engram:** `bench q8 engram`, the dense model plus an 8.7 GB table read by its third layer, 16 rows of 128 values per
+token, from a Samsung PM9C1a SSD:
+
+| | Without | With, new rows | With, rows seen before |
+|---|---|---|---|
+| Decode, 1 sequence | 95 tokens/s | 85 tokens/s | no measurable cost |
+| Prefill, 2,560 tokens | 2,262 tokens/s | 2,114 tokens/s | 2,366 tokens/s |
+
+The first row of prefill includes GPU warm-up, which is why the last column is faster than the first. Reading one token's 16
+rows takes 0.4 ms (median) and 0.7 ms (99th percentile); 256 tokens' rows take 20 ms.
+
 ## Latency through the full engine
 
 `cargo run --release -p iris-runtime --example latency`: the same size of model, 8-bit, on the RTX 2060. The tokenizer has one
@@ -199,8 +221,11 @@ token per character, so real models need several times fewer tokens for the same
 
 - The CPU backend matches Hugging Face `transformers` on a tiny random model to 3 parts in a million
   (`tools/make_reference.py` builds the fixture; nothing is downloaded).
+- So do a tiny Qwen3-style MoE and Qwen4's n-gram memory layer, which cover experts and Engram the same way.
 - Both GPUs match the CPU within 0.5% of the typical logit with floating-point inputs, for every operation, 4 and 8
   bits, looped and not. One-token-at-a-time and mixed-sequence batches are held to the same limit.
+- MoE with 8-bit inputs: a few tokens near a tie between experts can switch to another one. In the tiny random test model 5
+  of 40 did. Trained routers should have fewer near ties, but that is untested.
 - With 8-bit inputs (the default), the worst logit differs by 5-7% on these tiny random models. What that means for
   real model quality is **not yet measured**. `Precision::Exact` avoids it but is much slower.
 
@@ -232,7 +257,8 @@ the fastest choice per GPU and driver.
 1. **Kernel test:** done, except for a run on real AMD hardware.
 2. **Dense path:** done, except for a check against a real model.
 3. **First usable server:** done.
-4. **MoE, then Engram.** Looping already works; early exit and last-loop caching remain.
+4. **MoE, Engram, looping:** done. Remaining: keeping cold experts in system RAM, early exit and last-loop caching.
+   **Linear attention** is next; hybrid models such as Qwen4 need it.
 5. **Release:** cloud container, benchmarks, AMD testing.
 
 ## Sources

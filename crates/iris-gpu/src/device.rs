@@ -133,7 +133,8 @@ impl Gpu {
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
                 .shader_float16(true)
                 .shader_int8(true)
-                .vulkan_memory_model(true);
+                .vulkan_memory_model(true)
+                .timeline_semaphore(true);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
                 .subgroup_size_control(true)
                 .compute_full_subgroups(true)

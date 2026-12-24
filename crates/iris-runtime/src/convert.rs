@@ -34,13 +34,23 @@ pub fn convert(
     // Shapes are checked before anything is written.
     let mut list = vec![];
     for t in &plan.tensors {
+        if t.kind == TensorKind::Table {
+            let parts = weights.table_parts(&t.name);
+            let rows: usize = parts.iter().filter_map(|p| weights.shape(p)).map(|s| s[0]).sum();
+            let fits = rows == t.rows && parts.iter().all(|p| weights.shape(p).is_some_and(|s| s[1..] == [t.cols]));
+            ensure!(fits, "{} has {rows} rows, the adapter expects {}x{}", t.name, t.rows, t.cols);
+            list.push((t.name.clone(), Format::Rows, t.rows, t.cols));
+            continue;
+        }
         if t.stack.is_some() {
             // Checked as each part is read.
             list.push((t.name.clone(), format, t.rows, t.cols));
             continue;
         }
         let shape = weights.shape(&t.name).with_context(|| format!("the model has no tensor {}", t.name))?;
-        let want = if t.kind == TensorKind::Vector { vec![t.cols] } else { vec![t.rows, t.cols] };
+        // Vectors may be stored with extra dimensions of 1.
+        let want = if t.kind == TensorKind::Vector && t.rows == 1 { vec![t.cols] } else { vec![t.rows, t.cols] };
+        let shape: Vec<_> = shape.iter().copied().filter(|&d| t.kind != TensorKind::Vector || d != 1).collect();
         ensure!(shape == want, "{} has shape {shape:?}, the adapter expects {want:?}", t.name);
         list.push((t.name.clone(), if t.kind == TensorKind::Vector { Format::F32 } else { format }, t.rows, t.cols));
     }
@@ -48,6 +58,19 @@ pub fn convert(
     let part = dst.with_extension("iris.part");
     let mut w = Writer::create(&part, config, &list, &extra)?;
     for (i, (name, format, rows, cols)) in list.iter().enumerate() {
+        if *format == Format::Rows {
+            // Tables can be far larger than memory.
+            const CHUNK: usize = 1 << 18;
+            for part in weights.table_parts(name) {
+                let n = weights.shape(&part).map_or(0, |s| s[0]);
+                for first in (0..n).step_by(CHUNK) {
+                    let count = CHUNK.min(n - first);
+                    w.write_part(&quantize(&weights.read_rows(&part, first, count)?, count, *cols, *format)?)?;
+                }
+            }
+            progress(i + 1, list.len());
+            continue;
+        }
         let values = match plan.tensors[i].stack {
             Some((count, each)) => weights.read_stack(name, count, each, *cols)?,
             None => weights.read_f32(name)?,

@@ -71,8 +71,35 @@ impl SafeTensors {
         Ok(out)
     }
 
+    /// The tensors a lookup table is stored in: `name` itself, or its parts if it contains `{}`.
+    pub fn table_parts(&self, name: &str) -> Vec<String> {
+        if !name.contains("{}") {
+            return vec![name.into()];
+        }
+        (0..).map(|i| name.replace("{}", &i.to_string())).take_while(|n| self.tensors.contains_key(n)).collect()
+    }
+
+    /// Reads some rows of a matrix that may be too large to read at once.
+    pub fn read_rows(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>> {
+        let t = self.tensors.get(name).with_context(|| format!("tensor {name} is missing"))?;
+        ensure!(t.shape.len() == 2 && first + count <= t.shape[0], "{name}: rows out of range");
+        let row = (t.end - t.start) / t.shape[0].max(1) as u64;
+        let part = Info {
+            file: t.file,
+            dtype: t.dtype.clone(),
+            shape: vec![count, t.shape[1]],
+            start: t.start + first as u64 * row,
+            end: t.start + (first + count) as u64 * row,
+        };
+        self.read_info(name, &part)
+    }
+
     pub fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
         let t = self.tensors.get(name).with_context(|| format!("tensor {name} is missing"))?;
+        self.read_info(name, t)
+    }
+
+    fn read_info(&self, name: &str, t: &Info) -> Result<Vec<f32>> {
         let mut raw = vec![0; (t.end - t.start) as usize];
         self.files[t.file].read_exact_at(&mut raw, t.start)?;
         let two = |f: fn([u8; 2]) -> f32| raw.chunks_exact(2).map(|b| f([b[0], b[1]])).collect();

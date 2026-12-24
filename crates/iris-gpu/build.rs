@@ -8,6 +8,10 @@ use std::{env, fs, path::Path};
 const WEIGHT_SHADERS: &[&str] = &["embed", "matvec", "matmul_int8", "matmul_dot", "matmul_plain"];
 const EXPERT_SHADERS: &[&str] = &["matmul_int8", "matmul_dot", "matmul_plain"];
 const SHADERS: &[&str] = &[
+    "lookup",
+    "group_dot",
+    "spread",
+    "conv",
     "moe_route",
     "moe_group",
     "moe_assign",

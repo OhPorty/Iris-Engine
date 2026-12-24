@@ -5,7 +5,7 @@
 pub mod blocks;
 
 use anyhow::{Result, bail, ensure};
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 /// Teaches Iris one model architecture.
 pub trait Adapter: Send + Sync {
@@ -25,8 +25,10 @@ pub struct Tensor(pub usize);
 pub enum TensorKind {
     /// Quantized matrix, stored as rows x cols.
     Matrix,
-    /// 32-bit float vector (rows = 1).
+    /// 32-bit floats: a vector, or a few numbers per channel (rows x cols).
     Vector,
+    /// Lookup table that stays on disk.
+    Table,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +59,10 @@ pub enum Unary {
     /// Tanh approximation of GELU.
     GeluTanh,
     Relu,
+    Sigmoid,
+    Tanh,
+    /// Square root of the size, keeping the sign. Sizes below 1e-6 count as 1e-6; zero stays zero.
+    SignedSqrt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,8 +105,58 @@ pub struct Moe {
     pub normalize: bool,
 }
 
+/// Chooses which rows of a lookup table a token needs. It depends only on token ids, which is what lets
+/// the rows be fetched ahead of time.
+pub trait RowPicker: Send + Sync + std::fmt::Debug {
+    /// `recent` holds the last [`Lookup::context`] tokens, or fewer near the start, ending with the
+    /// current one. Pushes [`Lookup::per_token`] row numbers.
+    fn pick(&self, recent: &[u32], rows: &mut Vec<u64>);
+}
+
+#[derive(Clone, Debug)]
+pub struct Lookup {
+    pub table: Tensor,
+    pub per_token: usize,
+    /// How many recent tokens the choice depends on, including the current one.
+    pub context: usize,
+    pub picker: Arc<dyn RowPicker>,
+}
+
+impl Lookup {
+    /// Rows for the token at `pos`, given its sequence so far.
+    pub fn rows(&self, history: &[u32], pos: usize, out: &mut Vec<u64>) {
+        self.picker.pick(&history[(pos + 1).saturating_sub(self.context)..=pos], out);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Op {
+    /// The token's rows of a lookup table, joined end to end. Indexes [`Plan::lookups`].
+    Lookup {
+        lookup: usize,
+        out: Value,
+    },
+    /// Splits both inputs into equal groups; gives one dot product per group.
+    GroupDot {
+        a: Value,
+        b: Value,
+        out: Value,
+    },
+    /// Repeats `x` once per gate, multiplied by that gate.
+    Spread {
+        gates: Value,
+        x: Value,
+        out: Value,
+    },
+    /// Each channel mixes its own current and earlier values, `dilation` tokens apart. The kernel has a
+    /// row per channel, oldest token first.
+    Conv {
+        x: Value,
+        kernel: Tensor,
+        dilation: usize,
+        state: usize,
+        out: Value,
+    },
     /// `scores` holds one router score per expert.
     Moe {
         x: Value,
@@ -177,6 +233,10 @@ impl Op {
     pub fn out(&self) -> Value {
         match *self {
             Op::Embed { out, .. }
+            | Op::Lookup { out, .. }
+            | Op::GroupDot { out, .. }
+            | Op::Spread { out, .. }
+            | Op::Conv { out, .. }
             | Op::Moe { out, .. }
             | Op::Linear { out, .. }
             | Op::RmsNorm { out, .. }
@@ -192,8 +252,11 @@ impl Op {
 
     pub fn inputs(&self) -> Vec<Value> {
         match *self {
-            Op::Embed { .. } => vec![],
-            Op::Linear { x, .. }
+            Op::Embed { .. } | Op::Lookup { .. } => vec![],
+            Op::GroupDot { a, b, .. } => vec![a, b],
+            Op::Spread { gates, x, .. } => vec![gates, x],
+            Op::Conv { x, .. }
+            | Op::Linear { x, .. }
             | Op::RmsNorm { x, .. }
             | Op::Rope { x, .. }
             | Op::Unary { x, .. }
@@ -243,6 +306,8 @@ pub struct StateSpec {
     pub kv_heads: usize,
     pub head_dim: usize,
     pub copies: usize,
+    /// Attention keeps keys and values; convolutions keep one set of values.
+    pub pair: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -252,6 +317,7 @@ pub struct Plan {
     pub ops: Vec<Op>,
     pub sections: Vec<Section>,
     pub states: Vec<StateSpec>,
+    pub lookups: Vec<Lookup>,
     /// Width of each value.
     pub widths: Vec<usize>,
     /// Which shared buffer each value lives in.
@@ -267,6 +333,7 @@ pub struct PlanBuilder {
     ops: Vec<Op>,
     sections: Vec<Section>,
     states: Vec<StateSpec>,
+    lookups: Vec<Lookup>,
     widths: Vec<usize>,
     start: usize,
     copies: usize,
@@ -282,6 +349,7 @@ impl PlanBuilder {
             ops: vec![],
             sections: vec![],
             states: vec![],
+            lookups: vec![],
             widths: vec![],
             start: 0,
             copies: 1,
@@ -343,7 +411,7 @@ impl PlanBuilder {
     /// group's worth of scales is used for all of them.
     pub fn grouped_rms_norm(&mut self, x: Value, name: &str, group: usize, shared: bool, eps: f32) -> Value {
         let w = self.width(x);
-        let ok = group > 0 && group % 4 == 0 && w % group == 0;
+        let ok = group > 0 && group.is_multiple_of(4) && w.is_multiple_of(group);
         self.check(ok, || format!("{name}: groups of {group} don't fit width {w}"));
         let scale = self.tensor(name, TensorKind::Vector, 1, if shared { group } else { w });
         let out = self.value(w);
@@ -389,9 +457,63 @@ impl PlanBuilder {
             && spec.head_dim.is_multiple_of(8);
         self.check(ok, || format!("attention: inputs don't fit {spec:?}"));
         let state = self.states.len();
-        self.states.push(StateSpec { kv_heads: spec.kv_heads, head_dim: spec.head_dim, copies: self.copies });
+        self.states.push(StateSpec {
+            kv_heads: spec.kv_heads,
+            head_dim: spec.head_dim,
+            copies: self.copies,
+            pair: true,
+        });
         let out = self.value(qw);
         self.ops.push(Op::Attention { q, k, v, out, state, spec });
+        out
+    }
+
+    /// Reads `per_token` rows of an on-disk table for every token. `name` may contain `{}` if the model
+    /// stores the table in numbered parts.
+    pub fn lookup(
+        &mut self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        per_token: usize,
+        context: usize,
+        picker: Arc<dyn RowPicker>,
+    ) -> Value {
+        let ok = cols.is_multiple_of(32) && cols > 0 && per_token > 0 && context > 0;
+        self.check(ok, || format!("{name}: rows of {cols} values must be a multiple of 32"));
+        let table = self.tensor(name, TensorKind::Table, rows, cols);
+        self.lookups.push(Lookup { table, per_token, context, picker });
+        let out = self.value(per_token * cols);
+        self.ops.push(Op::Lookup { lookup: self.lookups.len() - 1, out });
+        out
+    }
+
+    pub fn group_dot(&mut self, a: Value, b: Value, groups: usize) -> Value {
+        let (wa, wb) = (self.width(a), self.width(b));
+        let ok = wa == wb && groups > 0 && wa % (groups * 4) == 0;
+        self.check(ok, || format!("group_dot: {groups} groups don't fit widths {wa} and {wb}"));
+        let out = self.value(groups);
+        self.ops.push(Op::GroupDot { a, b, out });
+        out
+    }
+
+    pub fn spread(&mut self, gates: Value, x: Value) -> Value {
+        let w = self.width(x);
+        self.check(w.is_multiple_of(4), || format!("spread: width {w} is not a multiple of 4"));
+        let out = self.value(self.width(gates) * w);
+        self.ops.push(Op::Spread { gates, x, out });
+        out
+    }
+
+    /// Causal depthwise convolution over the last `kernel` tokens, taken `dilation` apart.
+    pub fn conv(&mut self, x: Value, name: &str, kernel: usize, dilation: usize) -> Value {
+        let w = self.width(x);
+        self.check(w.is_multiple_of(4) && kernel > 0 && dilation > 0, || format!("{name}: bad convolution"));
+        let kernel = self.tensor(name, TensorKind::Vector, w, kernel);
+        let state = self.states.len();
+        self.states.push(StateSpec { kv_heads: 1, head_dim: w, copies: self.copies, pair: false });
+        let out = self.value(w);
+        self.ops.push(Op::Conv { x, kernel, dilation, state, out });
         out
     }
 
@@ -489,6 +611,7 @@ impl PlanBuilder {
             ops: self.ops,
             sections: self.sections,
             states: self.states,
+            lookups: self.lookups,
             widths: self.widths,
             slots,
             slot_widths,

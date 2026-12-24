@@ -25,6 +25,9 @@ void main() {
     else if (F == 3) r = 0.5 * x * (1.0 + tanh(clamp(0.7978846 * (x + 0.044715 * x * x * x), -20.0, 20.0)));
     else if (F == 4) r = max(x, 0.0);
     else if (F == 5) r = x * by;
+    else if (F == 8) r = 1.0 / (1.0 + exp(clamp(-x, -80.0, 80.0)));
+    else if (F == 9) r = tanh(clamp(x, -20.0, 20.0));
+    else if (F == 10) r = sign(x) * sqrt(max(abs(x), 1e-6));
     else {
         vec4 z = b[n * bstride / 4 + i];
         r = F == 6 ? x + z : x * z;

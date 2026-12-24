@@ -3,7 +3,7 @@ use crate::device::{BINDINGS, Buffer, Gpu};
 use anyhow::{Result, ensure};
 use ash::vk;
 use iris_model::{Binary, Moe, Op, Plan, Score, Section, Tensor, TensorKind, Token, Unary, Value};
-use iris_store::{Format, Store};
+use iris_store::{Format, Store, TableReader};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -28,11 +28,20 @@ pub struct Options {
     pub precision: Precision,
     /// Use cooperative matrices where the GPU has them. Turned off to test the fallback.
     pub matrix_hardware: bool,
+    /// Memory for recently used rows of each on-disk lookup table, in bytes.
+    pub table_cache: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { seqs: 1, ctx: 4096, batch: 256, precision: Precision::Fast, matrix_hardware: true }
+        Options {
+            seqs: 1,
+            ctx: 4096,
+            batch: 256,
+            precision: Precision::Fast,
+            matrix_hardware: true,
+            table_cache: 64 << 20,
+        }
     }
 }
 
@@ -65,6 +74,10 @@ enum Shader {
     MoeInt8,
     MoeDot,
     MoePlain,
+    Lookup,
+    GroupDot,
+    Spread,
+    Conv,
     MoeRoute,
     MoeGroup,
     MoeAssign,
@@ -88,7 +101,9 @@ impl Shader {
             Shader::MoeInt8 | Shader::MoeDot | Shader::MoePlain => &[3],
             Shader::MoeGroup => &[0, 1],
             Shader::MoeAssign => &[0, 1, 2],
-            Shader::MoeGather | Shader::MoeScatter => &[2],
+            Shader::MoeGather | Shader::MoeScatter | Shader::GroupDot | Shader::Spread => &[2],
+            Shader::Lookup => &[1],
+            Shader::Conv => &[3],
         }
     }
 
@@ -118,6 +133,10 @@ impl Shader {
             (Shader::MoeDot, true) => spv!("matmul_dot4x"),
             (Shader::MoePlain, false) => spv!("matmul_plain8x"),
             (Shader::MoePlain, true) => spv!("matmul_plain4x"),
+            (Shader::Lookup, _) => spv!("lookup"),
+            (Shader::GroupDot, _) => spv!("group_dot"),
+            (Shader::Spread, _) => spv!("spread"),
+            (Shader::Conv, _) => spv!("conv"),
             (Shader::MoeRoute, _) => spv!("moe_route"),
             (Shader::MoeGroup, _) => spv!("moe_group"),
             (Shader::MoeAssign, _) => spv!("moe_assign"),
@@ -148,6 +167,13 @@ pub struct GpuModel {
     ropes: HashMap<(usize, u32), Buffer>,
     quant: (Buffer, Buffer),
     moe: Option<MoeBuffers>,
+    tables: Vec<Table>,
+    /// Token ids by sequence, kept if the model has lookup tables.
+    history: Vec<Vec<u32>>,
+    /// Tokens expected after the current step; see `expect`.
+    upcoming: Vec<Token>,
+    /// Tells the GPU that table rows have arrived, and the last value used.
+    arrived: (vk::Semaphore, u64),
     tokens: Buffer,
     readback: Buffer,
     pipelines: HashMap<PipelineKey, vk::Pipeline>,
@@ -159,6 +185,12 @@ pub struct GpuModel {
     /// Timestamp pool and its size; set while profiling.
     timer: Option<(vk::QueryPool, u32)>,
     profile: BTreeMap<String, (u32, f64)>,
+}
+
+/// A lookup table on disk and the buffer its rows are delivered in.
+struct Table {
+    reader: TableReader,
+    rows: Buffer,
 }
 
 /// Everything a step's commands depend on. Token ids, sequences and positions are read from a
@@ -174,7 +206,10 @@ struct Shape {
 }
 
 struct Recorded {
-    cmd: vk::CommandBuffer,
+    /// The first part, then one per lookup table, which must wait for that table's rows.
+    cmds: Vec<vk::CommandBuffer>,
+    /// Lookup tables in the order those parts need them.
+    tables: Vec<usize>,
     descriptors: vk::DescriptorPool,
     /// Shaders in the order they run.
     log: Vec<Shader>,
@@ -206,10 +241,13 @@ fn f(v: f32) -> u32 {
 /// Makes everything written so far visible to everything that follows.
 fn full_barrier(dev: &ash::Device, cmd: vk::CommandBuffer) {
     use vk::{AccessFlags as A, PipelineStageFlags as S};
-    let b = [vk::MemoryBarrier::default().src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE).dst_access_mask(
-        A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::HOST_READ | A::INDIRECT_COMMAND_READ,
-    )];
-    let (from, to) = (S::COMPUTE_SHADER | S::TRANSFER, S::COMPUTE_SHADER | S::TRANSFER | S::HOST | S::DRAW_INDIRECT);
+    let b = [vk::MemoryBarrier::default()
+        .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE | A::HOST_WRITE)
+        .dst_access_mask(
+            A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::HOST_READ | A::INDIRECT_COMMAND_READ,
+        )];
+    let (from, to) =
+        (S::COMPUTE_SHADER | S::TRANSFER | S::HOST, S::COMPUTE_SHADER | S::TRANSFER | S::HOST | S::DRAW_INDIRECT);
     unsafe { dev.cmd_pipeline_barrier(cmd, from, to, vk::DependencyFlags::empty(), &b, &[], &[]) }
 }
 
@@ -253,6 +291,9 @@ struct Recorder<'a> {
     timer: Option<(vk::QueryPool, u32)>,
     /// Shaders run so far in this step, kept while profiling.
     log: Vec<Shader>,
+    /// Command buffers for later parts, and the lookup tables they start with.
+    later: std::vec::IntoIter<vk::CommandBuffer>,
+    tables: Vec<usize>,
     /// Buffers read and written since the last barrier.
     reads: Vec<vk::Buffer>,
     writes: Vec<vk::Buffer>,
@@ -352,6 +393,20 @@ impl Recorder<'_> {
         Ok(())
     }
 
+    /// Ends the current command buffer and starts the next, which will wait for a table's rows.
+    fn next_part(&mut self, table: usize) -> Result<()> {
+        let dev = &self.gpu.dev;
+        let next = self.later.next().expect("one part per table");
+        unsafe {
+            dev.end_command_buffer(self.cmd)?;
+            dev.begin_command_buffer(next, &vk::CommandBufferBeginInfo::default())?;
+        }
+        self.cmd = next;
+        self.tables.push(table);
+        self.barrier();
+        Ok(())
+    }
+
     fn fill(&mut self, b: &Buffer, value: u32) {
         if self.reads.contains(&b.raw) || self.writes.contains(&b.raw) {
             self.barrier();
@@ -393,7 +448,7 @@ impl GpuModel {
             .iter()
             .map(|s| {
                 let n = s.copies * opt.seqs * cache_len(opt.ctx) * s.kv_heads * s.head_dim * 2;
-                Ok((buf(n)?, buf(n)?))
+                Ok((buf(n)?, buf(if s.pair { n } else { 0 })?))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut moe: Option<[usize; 4]> = None; // most pairs, experts, slots, and the widest value
@@ -427,7 +482,22 @@ impl GpuModel {
             (pool, cmd, fence)
         };
         let quantized = (batch * widest).max(moe.map_or(0, |[_, _, slots, width]| slots * width));
+        let mut tables = vec![];
+        for l in &plan.lookups {
+            let reader = store.table(&plan.tensors[l.table.0].name, opt.table_cache)?;
+            let rows = Buffer::new(gpu, (batch * l.per_token * reader.row_bytes()) as u64, true)?;
+            tables.push(Table { reader, rows });
+        }
+        let arrived = unsafe {
+            let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None)?
+        };
+        let history = if tables.is_empty() { vec![] } else { vec![vec![0; opt.ctx]; opt.seqs] };
         let mut m = GpuModel {
+            tables,
+            history,
+            upcoming: vec![],
+            arrived: (arrived, 0),
             gpu: gpu.clone(),
             weights: vec![],
             slots,
@@ -493,7 +563,17 @@ impl GpuModel {
             let e = store.get(&t.name)?;
             let shape = (e.rows, e.cols) == (t.rows, t.cols);
             ensure!(shape, "{} is {}x{}, the plan expects {}x{}", t.name, e.rows, e.cols, t.rows, t.cols);
-            ensure!((e.format == Format::F32) == (t.kind == TensorKind::Vector), "{} has the wrong format", t.name);
+            let fits = match t.kind {
+                TensorKind::Vector => e.format == Format::F32,
+                TensorKind::Table => e.format == Format::Rows,
+                TensorKind::Matrix => matches!(e.format, Format::Q8 | Format::Q4),
+            };
+            ensure!(fits, "{} has the wrong format", t.name);
+            if t.kind == TensorKind::Table {
+                // Stays on disk; this only keeps tensor numbers lined up.
+                self.weights.push(Weights { buffer: Buffer::new(&self.gpu, 0, false)?, format: e.format, scales: 0 });
+                continue;
+            }
             let buffer = Buffer::new(&self.gpu, e.bytes, false)?;
             let mut at = 0;
             while at < e.bytes {
@@ -549,14 +629,34 @@ impl GpuModel {
     }
 
     fn run(&self, cmd: vk::CommandBuffer) -> Result<()> {
-        let dev = &self.gpu.dev;
-        let cmds = [cmd];
+        self.start(&[cmd], 0)?;
+        self.wait()
+    }
+
+    /// Starts command buffers in order. All but the first wait for `arrived` to reach `base` plus their
+    /// position, so everything that doesn't depend on table rows gets going right away.
+    fn start(&self, cmds: &[vk::CommandBuffer], base: u64) -> Result<()> {
+        let values: Vec<_> = (0..cmds.len() as u64).map(|i| [base + i]).collect();
+        let mut waits: Vec<_> =
+            values.iter().map(|v| vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(v)).collect();
+        let (semaphore, stage) = ([self.arrived.0], [vk::PipelineStageFlags::ALL_COMMANDS]);
+        let submits: Vec<_> = waits
+            .iter_mut()
+            .enumerate()
+            .map(|(i, w)| {
+                let s = vk::SubmitInfo::default().command_buffers(&cmds[i..=i]);
+                if i == 0 { s } else { s.wait_semaphores(&semaphore).wait_dst_stage_mask(&stage).push_next(w) }
+            })
+            .collect();
+        let queue = self.gpu.queue.lock().unwrap();
+        unsafe { self.gpu.dev.queue_submit(*queue, &submits, self.fence)? };
+        Ok(())
+    }
+
+    fn wait(&self) -> Result<()> {
         unsafe {
-            let queue = self.gpu.queue.lock().unwrap();
-            dev.queue_submit(*queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence)?;
-            drop(queue);
-            dev.wait_for_fences(&[self.fence], true, u64::MAX)?;
-            dev.reset_fences(&[self.fence])?;
+            self.gpu.dev.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            self.gpu.dev.reset_fences(&[self.fence])?;
         }
         Ok(())
     }
@@ -598,7 +698,10 @@ impl GpuModel {
             for pass in 0..loops.unwrap_or(s.copies).min(s.copies) {
                 for h in 0..s.kv_heads {
                     let at = ((pass * self.opt.seqs + seq) * s.kv_heads + h) as u64 * head;
-                    out.extend([(k.raw, at, len as u64 * row), (v.raw, at, len as u64 * row)]);
+                    out.push((k.raw, at, len as u64 * row));
+                    if s.pair {
+                        out.push((v.raw, at, len as u64 * row));
+                    }
                 }
             }
         }
@@ -620,13 +723,19 @@ impl GpuModel {
             })?;
             out.extend_from_slice(&staging.bytes()[..size as usize]);
         }
+        if let Some(h) = self.history.get(seq) {
+            out.extend(h[..len].iter().flat_map(|t| t.to_le_bytes()));
+        }
         Ok(out)
     }
 
     /// Restores state saved by [`GpuModel::save_state`] into any sequence.
-    pub fn load_state(&self, seq: usize, len: usize, loops: Option<usize>, data: &[u8]) -> Result<()> {
+    pub fn load_state(&mut self, seq: usize, len: usize, loops: Option<usize>, data: &[u8]) -> Result<()> {
         let regions = self.state_regions(seq, len, loops)?;
         let total: u64 = regions.iter().map(|r| r.2).sum();
+        let tokens = if self.history.is_empty() { 0 } else { len * 4 };
+        ensure!(data.len() >= tokens, "saved state is too short");
+        let (data, tokens) = data.split_at(data.len() - tokens);
         ensure!(data.len() as u64 == total, "saved state has {} bytes, expected {total}", data.len());
         let mut staging = Buffer::new(&self.gpu, STAGING.min(total), true)?;
         let mut rest = data;
@@ -641,13 +750,20 @@ impl GpuModel {
                 }
             })?;
         }
+        for (i, t) in tokens.chunks_exact(4).enumerate() {
+            self.history[seq][i] = u32::from_le_bytes(t.try_into()?);
+        }
         Ok(())
     }
 
     /// Copies the first `len` positions of one sequence to another without leaving the GPU.
-    pub fn copy_state(&self, from: usize, to: usize, len: usize, loops: Option<usize>) -> Result<()> {
+    pub fn copy_state(&mut self, from: usize, to: usize, len: usize, loops: Option<usize>) -> Result<()> {
         if from == to || len == 0 {
             return Ok(());
+        }
+        if !self.history.is_empty() {
+            let tokens = self.history[from][..len].to_vec();
+            self.history[to][..len].copy_from_slice(&tokens);
         }
         let (src, dst) = (self.state_regions(from, len, loops)?, self.state_regions(to, len, loops)?);
         self.submit(|dev, cmd| unsafe {
@@ -680,6 +796,9 @@ impl GpuModel {
                     outputs <= MAX_OUTPUTS
                 })
                 .count();
+            if rest.len() > n {
+                self.expect(&rest[n..(n + self.opt.batch).min(rest.len())]);
+            }
             self.step(&rest[..n], loops, &mut out)?;
             rest = &rest[n..];
         }
@@ -734,8 +853,8 @@ impl GpuModel {
             }
             self.record(shape)?;
         }
+        self.execute(shape, batch)?;
         let rec = &self.recorded[&shape];
-        self.run(rec.cmd)?;
         if let Some((pool, _)) = self.timer {
             let mut t = vec![0u64; rec.log.len() + 1];
             let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
@@ -754,10 +873,69 @@ impl GpuModel {
         Ok(())
     }
 
+    /// Runs recorded commands, fetching table rows from disk while the GPU works.
+    fn execute(&mut self, shape: Shape, batch: &[Token]) -> Result<()> {
+        if !self.tables.is_empty() {
+            for t in batch {
+                self.history[t.seq as usize][t.pos as usize] = t.id;
+            }
+        }
+        let rec = &self.recorded[&shape];
+        let base = self.arrived.1;
+        self.start(&rec.cmds[..=rec.tables.len()], base)?;
+        let mut result = Ok(());
+        for &t in &rec.tables {
+            let l = &self.plan.lookups[t];
+            let mut rows = Vec::with_capacity(batch.len() * l.per_token);
+            batch.iter().for_each(|t| l.rows(&self.history[t.seq as usize], t.pos as usize, &mut rows));
+            let table = &mut self.tables[t];
+            if result.is_ok() {
+                result = if rows.len() == batch.len() * l.per_token {
+                    table.reader.read(&rows, table.rows.bytes_mut())
+                } else {
+                    Err(anyhow::anyhow!("a row picker returned {} rows for {} tokens", rows.len(), batch.len()))
+                };
+            }
+            // Signalled even after an error: the GPU is already waiting and must be let go.
+            self.arrived.1 += 1;
+            let info = vk::SemaphoreSignalInfo::default().semaphore(self.arrived.0).value(self.arrived.1);
+            unsafe { self.gpu.dev.signal_semaphore(&info)? };
+        }
+        let upcoming = std::mem::take(&mut self.upcoming);
+        if result.is_ok() && !upcoming.is_empty() {
+            // The GPU is busy for a while yet. Failures don't matter: the rows are read again when needed.
+            for t in &upcoming {
+                self.history[t.seq as usize][t.pos as usize] = t.id;
+            }
+            for (l, table) in self.plan.lookups.iter().zip(&mut self.tables) {
+                let mut rows = vec![];
+                upcoming.iter().for_each(|t| l.rows(&self.history[t.seq as usize], t.pos as usize, &mut rows));
+                let _ = table.reader.read(&rows, &mut vec![0; rows.len() * table.reader.row_bytes()]);
+            }
+        }
+        self.wait()?;
+        result
+    }
+
+    /// Announces tokens the step after next will process, such as the rest of a prompt, so that their
+    /// table rows can be fetched during the next step. Does nothing for models without tables.
+    pub fn expect(&mut self, tokens: &[Token]) {
+        self.upcoming.clear();
+        if !self.tables.is_empty() {
+            let fits = |t: &&Token| (t.seq as usize) < self.opt.seqs && (t.pos as usize) < self.opt.ctx;
+            self.upcoming.extend(tokens.iter().filter(fits));
+        }
+    }
+
+    /// Rows found in memory and rows read from disk so far, for each lookup table.
+    pub fn table_stats(&self) -> Vec<(u64, u64)> {
+        self.tables.iter().map(|t| (t.reader.hits, t.reader.misses)).collect()
+    }
+
     fn clear_recorded(&mut self) {
         for (_, r) in self.recorded.drain() {
             unsafe {
-                self.gpu.dev.free_command_buffers(self.pool, &[r.cmd]);
+                self.gpu.dev.free_command_buffers(self.pool, &r.cmds);
                 self.gpu.dev.destroy_descriptor_pool(r.descriptors, None);
             }
         }
@@ -776,15 +954,17 @@ impl GpuModel {
             let size = [vk::DescriptorPoolSize { ty, descriptor_count: sets * BINDINGS as u32 }];
             let info = vk::DescriptorPoolCreateInfo::default().max_sets(sets).pool_sizes(&size);
             let descriptors = dev.create_descriptor_pool(&info, None)?;
-            let info = vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1);
-            Recorded { cmd: dev.allocate_command_buffers(&info)?[0], descriptors, log: vec![] }
+            let parts = 1 + self.tables.len() as u32;
+            let info = vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(parts);
+            Recorded { cmds: dev.allocate_command_buffers(&info)?, tables: vec![], descriptors, log: vec![] }
         };
-        let (cmd, descriptors) = (rec.cmd, rec.descriptors);
+        let (cmds, descriptors) = (rec.cmds.clone(), rec.descriptors);
         // Stored before recording, so an error part-way still frees it.
         self.recorded.insert(shape, rec);
-        match self.record_ops(shape, &passes, cmd, descriptors) {
-            Ok(log) => {
-                self.recorded.get_mut(&shape).unwrap().log = log;
+        match self.record_ops(shape, &passes, &cmds, descriptors) {
+            Ok((log, tables)) => {
+                let r = self.recorded.get_mut(&shape).unwrap();
+                (r.log, r.tables) = (log, tables);
                 Ok(())
             }
             Err(e) => {
@@ -798,10 +978,11 @@ impl GpuModel {
         &mut self,
         shape: Shape,
         passes: &[usize],
-        cmd: vk::CommandBuffer,
+        cmds: &[vk::CommandBuffer],
         descriptors: vk::DescriptorPool,
-    ) -> Result<Vec<Shader>> {
-        let GpuModel { gpu, plan, opt, weights, slots, kv, ropes, quant, moe, pipelines, .. } = self;
+    ) -> Result<(Vec<Shader>, Vec<usize>)> {
+        let (cmd, later) = (cmds[0], &cmds[1..]);
+        let GpuModel { gpu, plan, opt, weights, slots, kv, ropes, quant, moe, tables, pipelines, .. } = self;
         let dev = &gpu.dev;
         unsafe { dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())? };
         full_barrier(dev, cmd);
@@ -819,6 +1000,8 @@ impl GpuModel {
             log: vec![],
             reads: vec![],
             writes: vec![],
+            later: later.to_vec().into_iter(),
+            tables: vec![],
         };
         if let Some((pool, size)) = self.timer {
             unsafe {
@@ -850,6 +1033,33 @@ impl GpuModel {
                         r.run(Shader::Map, false, &[func], &[slot(a), b, y], &[w as u32, st, bst, f(by)], per4, n)
                     };
                     match op {
+                        Op::Lookup { lookup, .. } => {
+                            let d = plan.tensors[plan.lookups[*lookup].table.0].cols;
+                            // Later passes of a loop find the rows already there.
+                            if !r.tables.contains(lookup) {
+                                r.next_part(*lookup)?;
+                            }
+                            let words = tables[*lookup].reader.row_bytes() / 4;
+                            let push = [w as u32, st, d as u32, words as u32];
+                            r.run(Shader::Lookup, false, &[], &[(tables[*lookup].rows.raw, 0), y], &push, per4, n)?;
+                        }
+                        Op::GroupDot { a, b, .. } => {
+                            let push = [(width(*a) / w) as u32, stride(width(*a)) as u32, st];
+                            r.run(Shader::GroupDot, false, &[], &[slot(*a), slot(*b), y], &push, w, n)?;
+                        }
+                        Op::Spread { gates, x, .. } => {
+                            let (g, v) = (width(*gates), width(*x));
+                            let push = [w as u32, v as u32, stride(v) as u32, stride(g) as u32, st];
+                            r.run(Shader::Spread, false, &[], &[slot(*gates), slot(*x), y], &push, per4, n)?;
+                        }
+                        Op::Conv { x, kernel, dilation, state, .. } => {
+                            let cache = (kv[*state].0.raw, 0);
+                            let (ctx, base) = (cache_len(opt.ctx) as u32, (pass * opt.seqs) as u32);
+                            let push = [w as u32, st, 1, w as u32, ctx, base];
+                            r.run(Shader::CacheWrite, false, &[], &[slot(*x), tokens, cache], &push, per4, n)?;
+                            let push = [w as u32, st, plan.tensors[kernel.0].cols as u32, *dilation as u32, ctx, base];
+                            r.run(Shader::Conv, false, &[], &[cache, whole(*kernel), tokens, y], &push, per4, n)?;
+                        }
                         Op::Embed { table, .. } => {
                             let q4 = weights[table.0].format == Format::Q4;
                             let binds = [whole(*table), scales(*table), tokens, y];
@@ -1056,12 +1266,11 @@ impl GpuModel {
         if shape.outputs > 0 {
             let region = [vk::BufferCopy::default().size((shape.outputs * stride(plan.vocab) * 4) as u64)];
             r.barrier();
-            unsafe { dev.cmd_copy_buffer(cmd, slot(plan.logits).0, self.readback.raw, &region) };
+            unsafe { dev.cmd_copy_buffer(r.cmd, slot(plan.logits).0, self.readback.raw, &region) };
             r.barrier();
         }
-        let log = r.log;
-        unsafe { dev.end_command_buffer(cmd)? };
-        Ok(log)
+        unsafe { dev.end_command_buffer(r.cmd)? };
+        Ok((r.log, r.tables))
     }
 }
 
@@ -1094,6 +1303,9 @@ fn unary(f: Unary) -> u32 {
         Unary::Gelu => 2,
         Unary::GeluTanh => 3,
         Unary::Relu => 4,
+        Unary::Sigmoid => 8,
+        Unary::Tanh => 9,
+        Unary::SignedSqrt => 10,
     }
 }
 
@@ -1116,6 +1328,7 @@ impl Drop for GpuModel {
             if let Some((pool, _)) = self.timer {
                 dev.destroy_query_pool(pool, None);
             }
+            dev.destroy_semaphore(self.arrived.0, None);
             dev.destroy_fence(self.fence, None);
             dev.destroy_command_pool(self.pool, None);
         }

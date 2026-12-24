@@ -7,10 +7,14 @@
 //! panels of 16: within a panel, group 0 of all 16 rows comes first, then group 1, and so on. Rows
 //! are padded with zeros to a multiple of 64. All integers come first, then all scales.
 //!
+//! Lookup tables come last. They are read row by row from disk and never loaded.
+//!
 //! A file can also carry small named attachments such as the tokenizer, so it is all a server needs.
 mod safetensors;
+mod table;
 
 pub use safetensors::SafeTensors;
+pub use table::TableReader;
 
 use anyhow::{Context, Result, ensure};
 use half::f16;
@@ -29,6 +33,8 @@ pub enum Format {
     F32,
     Q8,
     Q4,
+    /// Lookup table: 8-bit, with each row's bytes and scales together so it can be read on its own.
+    Rows,
 }
 
 impl Format {
@@ -39,12 +45,19 @@ impl Format {
             Format::F32 => n * 4,
             Format::Q8 => n,
             Format::Q4 => n / 2,
+            Format::Rows => rows * self.row_bytes(cols),
         }
+    }
+
+    /// Bytes of one lookup table row.
+    pub fn row_bytes(self, cols: usize) -> usize {
+        (cols + cols / 32 * 2).next_multiple_of(4)
     }
 
     pub fn total_bytes(self, rows: usize, cols: usize) -> usize {
         match self {
             Format::F32 => rows * cols * 4,
+            Format::Rows => rows * self.row_bytes(cols),
             _ => self.int_bytes(rows, cols) + rows.next_multiple_of(ROW_ALIGN) * cols / 32 * 2,
         }
     }
@@ -88,6 +101,9 @@ pub fn quantize(data: &[f32], rows: usize, cols: usize, format: Format) -> Resul
         return Ok(data.iter().flat_map(|v| v.to_le_bytes()).collect());
     }
     ensure!(cols % 32 == 0, "matrix width {cols} is not a multiple of 32");
+    if format == Format::Rows {
+        return Ok(quantize_rows(data, cols));
+    }
     let ints = format.int_bytes(rows, cols);
     let mut out = vec![0u8; format.total_bytes(rows, cols)];
     let (qs, ss) = out.split_at_mut(ints);
@@ -115,10 +131,35 @@ pub fn quantize(data: &[f32], rows: usize, cols: usize, format: Format) -> Resul
     Ok(out)
 }
 
+fn quantize_rows(data: &[f32], cols: usize) -> Vec<u8> {
+    let bytes = Format::Rows.row_bytes(cols);
+    let mut out = vec![0; data.len() / cols * bytes];
+    for (row, to) in data.chunks_exact(cols).zip(out.chunks_exact_mut(bytes)) {
+        let (qs, ss) = to.split_at_mut(cols);
+        for (g, group) in row.chunks_exact(32).enumerate() {
+            let step = f16::from_f32(group.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0);
+            ss[g * 2..][..2].copy_from_slice(&step.to_le_bytes());
+            let inv = if step.to_f32() == 0.0 { 0.0 } else { 1.0 / step.to_f32() };
+            for (q, v) in qs[g * 32..].iter_mut().zip(group) {
+                *q = (v * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+            }
+        }
+    }
+    out
+}
+
 /// Expands stored bytes back to a row-major matrix.
 pub fn dequantize(bytes: &[u8], rows: usize, cols: usize, format: Format) -> Vec<f32> {
     if format == Format::F32 {
         return bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    }
+    if format == Format::Rows {
+        let value = |row: &[u8], c: usize| {
+            let s = cols + c / 32 * 2;
+            row[c] as i8 as f32 * f16::from_le_bytes([row[s], row[s + 1]]).to_f32()
+        };
+        let rows = bytes.chunks_exact(format.row_bytes(cols));
+        return rows.flat_map(|row| (0..cols).map(move |c| value(row, c))).collect();
     }
     let (qs, ss) = bytes.split_at(format.int_bytes(rows, cols));
     let mut out = Vec::with_capacity(rows * cols);
@@ -143,6 +184,8 @@ pub struct Writer {
     header: Header,
     data_start: u64,
     next: usize,
+    /// Bytes of the current tensor written so far.
+    part: u64,
 }
 
 impl Writer {
@@ -158,12 +201,18 @@ impl Writer {
         for (name, format, rows, cols) in tensors {
             let bytes = format.total_bytes(*rows, *cols) as u64;
             entries.push(Entry { name: name.clone(), format: *format, rows: *rows, cols: *cols, offset, bytes });
-            offset = (offset + bytes).next_multiple_of(ALIGN);
+            if *format != Format::Rows {
+                offset = (offset + bytes).next_multiple_of(ALIGN);
+            }
         }
         let mut listed = vec![];
         for (name, data) in attachments {
             listed.push(Attachment { name: name.to_string(), offset, bytes: data.len() as u64 });
             offset = (offset + data.len() as u64).next_multiple_of(ALIGN);
+        }
+        for e in entries.iter_mut().filter(|e| e.format == Format::Rows) {
+            e.offset = offset;
+            offset = (offset + e.bytes).next_multiple_of(ALIGN);
         }
         let header = Header { config, tensors: entries, attachments: listed };
         let json = serde_json::to_vec(&header)?;
@@ -177,15 +226,25 @@ impl Writer {
         for (a, (_, data)) in header.attachments.iter().zip(attachments) {
             file.write_all_at(data, data_start + a.offset)?;
         }
-        Ok(Writer { file, header, data_start, next: 0 })
+        Ok(Writer { file, header, data_start, next: 0, part: 0 })
     }
 
     /// Writes the next tensor's already-converted bytes.
     pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
         let e = self.header.tensors.get(self.next).context("more tensors written than declared")?;
         ensure!(bytes.len() as u64 == e.bytes, "{}: got {} bytes, expected {}", e.name, bytes.len(), e.bytes);
-        self.file.write_all_at(bytes, self.data_start + e.offset)?;
-        self.next += 1;
+        self.write_part(bytes)
+    }
+
+    /// Writes some of the next tensor. The one after it follows once this one is complete.
+    pub fn write_part(&mut self, bytes: &[u8]) -> Result<()> {
+        let e = self.header.tensors.get(self.next).context("more tensors written than declared")?;
+        ensure!(self.part + bytes.len() as u64 <= e.bytes, "{}: too many bytes", e.name);
+        self.file.write_all_at(bytes, self.data_start + e.offset + self.part)?;
+        self.part += bytes.len() as u64;
+        if self.part == e.bytes {
+            (self.next, self.part) = (self.next + 1, 0);
+        }
         Ok(())
     }
 
@@ -257,10 +316,10 @@ impl Store {
         &self.fingerprint
     }
 
-    /// Bytes of weights and attachments.
+    /// Bytes of weights and attachments, without lookup tables.
     pub fn size(&self) -> u64 {
         let end = |o: u64, b: u64| o + b;
-        let t = self.header.tensors.iter().map(|e| end(e.offset, e.bytes));
+        let t = self.header.tensors.iter().filter(|e| e.format != Format::Rows).map(|e| end(e.offset, e.bytes));
         t.chain(self.header.attachments.iter().map(|a| end(a.offset, a.bytes))).max().unwrap_or(0)
     }
 
@@ -276,8 +335,10 @@ impl Store {
 
     fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<()> {
         match &self.memory {
-            Some(m) => out.copy_from_slice(&m[offset as usize..][..out.len()]),
-            None => self.file.read_exact_at(out, self.data_start + offset)?,
+            Some(m) if offset as usize + out.len() <= m.len() => {
+                out.copy_from_slice(&m[offset as usize..][..out.len()])
+            }
+            _ => self.file.read_exact_at(out, self.data_start + offset)?,
         }
         Ok(())
     }
@@ -346,6 +407,38 @@ mod tests {
         for cut in [0, 10, 20, 4096 + 100, 8192 + 2] {
             std::fs::write(&path, &full[..cut]).unwrap();
             assert!(Store::open(&path).is_err(), "accepted a file cut to {cut} bytes");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn table_rows_come_back_from_disk() {
+        let path = std::env::temp_dir().join(format!("iris-table-{}.iris", std::process::id()));
+        let (rows, cols) = (5000, 96);
+        let data: Vec<f32> = (0..rows * cols).map(|i| ((i * 7919) % 2003) as f32 / 1000.0 - 1.0).collect();
+        let list = [("t".into(), Format::Rows, rows, cols), ("a".into(), Format::F32, 1, 64)];
+        let mut w = Writer::create(&path, serde_json::json!({}), &list, &[]).unwrap();
+        let bytes = quantize(&data, rows, cols, Format::Rows).unwrap();
+        bytes.chunks(100_001).for_each(|c| w.write_part(c).unwrap());
+        w.write(&[1; 256]).unwrap();
+        w.finish().unwrap();
+        let mut s = Store::open(&path).unwrap();
+        s.warm().unwrap();
+        assert!(s.size() <= 4096, "tables must stay out of memory");
+        let b = Format::Rows.row_bytes(cols);
+        for cache in [0, 50 * b, 1 << 20] {
+            let mut t = s.table("t", cache).unwrap();
+            for _ in 0..6 {
+                // Repeats within a request, both ends of the table, and rows that cross pages.
+                let want: Vec<u64> = (0..300).map(|i| [0, 4999, i * 37 % 5000, 7][i as usize % 4]).collect();
+                let mut out = vec![0; want.len() * b];
+                t.read(&want, &mut out).unwrap();
+                for (r, got) in want.iter().zip(out.chunks_exact(b)) {
+                    assert_eq!(got, &bytes[*r as usize * b..][..b], "row {r}");
+                }
+            }
+            assert!(t.cached_bytes() <= cache);
+            assert!(t.read(&[5000], &mut vec![0; b]).is_err());
         }
         std::fs::remove_file(&path).unwrap();
     }

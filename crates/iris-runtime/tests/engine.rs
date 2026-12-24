@@ -1,10 +1,10 @@
 //! Runs the whole engine on a tiny random model.
 use iris_runtime::{Config, Done, Engine, ErrorCode, Event, Level, Prompt, Reason, Registry, Request, Running, State};
-use iris_testkit::{EXAMPLE_ARCHITECTURE, ExampleDecoder, TempDir, tiny_model};
+use iris_testkit::{EXAMPLE_ARCHITECTURE, ExampleDecoder, ExampleEngram, ExampleMoe, TempDir, tiny_model};
 use serde_json::{Value, json};
 use std::{
     sync::mpsc::{Receiver, channel},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 fn registry() -> Registry {
@@ -273,29 +273,46 @@ fn two_models_run_side_by_side() {
 }
 
 #[test]
-fn converts_a_hugging_face_folder() {
+fn converts_hugging_face_folders() {
     let d = TempDir::new().unwrap();
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../iris-testkit/tests/fixtures");
-    let src = d.0.join("hf");
-    std::fs::create_dir(&src).unwrap();
-    let reference: Value = serde_json::from_slice(&std::fs::read(fixtures.join("dense.json")).unwrap()).unwrap();
-    let mut config = reference["config"].clone();
-    config["architectures"] = json!([EXAMPLE_ARCHITECTURE]);
-    config["eos_token_id"] = json!(255);
-    std::fs::write(src.join("config.json"), config.to_string()).unwrap();
-    std::fs::copy(fixtures.join("dense.safetensors"), src.join("model.safetensors")).unwrap();
-    let mut tokenizer = iris_testkit::byte_tokenizer();
-    tokenizer["added_tokens"] = json!([]); // this model's vocabulary has only the 256 bytes
-    std::fs::write(src.join("tokenizer.json"), tokenizer.to_string()).unwrap();
-    let out = d.0.join("tiny.iris");
+    let all = registry().with("moe", ExampleMoe).with("engram", ExampleEngram).with("dense", ExampleDecoder);
     let q8 = iris_store::Format::Q8;
-    iris_runtime::convert(&registry(), &src, &out, q8, |_, _| {}).unwrap();
-    let e = start(&d, |_| {});
-    let t = Instant::now();
-    assert_eq!(run(&e, request("hello", 4, letters())).1.output_tokens, 4);
-    println!("cold start to finish: {:?}", t.elapsed());
-    let none = iris_runtime::convert(&Registry::new(), &src, &out, q8, |_, _| {}).unwrap_err();
-    assert!(format!("{none:#}").contains("no adapter for ExampleDecoder"), "{none:#}");
+    for name in ["dense", "moe", "engram"] {
+        let src = d.0.join(name);
+        std::fs::create_dir(&src).unwrap();
+        let reference = std::fs::read(fixtures.join(format!("{name}.json"))).unwrap();
+        let mut config = serde_json::from_slice::<Value>(&reference).unwrap()["config"].clone();
+        config["architectures"] = json!([name]);
+        config["eos_token_id"] = json!(255);
+        std::fs::write(src.join("config.json"), config.to_string()).unwrap();
+        std::fs::copy(fixtures.join(format!("{name}.safetensors")), src.join("model.safetensors")).unwrap();
+        let mut tokenizer = iris_testkit::byte_tokenizer();
+        tokenizer["added_tokens"] = json!([]); // these vocabularies have only the 256 bytes
+        std::fs::write(src.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+        iris_runtime::convert(&all, &src, &d.0.join(format!("{name}.iris")), q8, |_, _| {}).unwrap();
+    }
+    let c = Config {
+        models: d.0.clone(),
+        cache: d.0.join("cache"),
+        ctx: 512,
+        batch: 64,
+        exact: true,
+        ..Default::default()
+    };
+    let e = Engine::start(None, all, c).unwrap();
+    for name in ["dense", "moe", "engram"] {
+        let ask = json!({ "model": name, "format": { "regex": "[a-z ]{400}" } });
+        // Long enough to need several steps, then again from the cache.
+        let prompt = "The old mine creaked at night. ".repeat(8);
+        let (a, _) = run(&e, request(&prompt, 12, ask.clone()));
+        let (b, done) = run(&e, request(&prompt, 12, ask));
+        assert_eq!((a.len(), &a), (12, &b), "{name}");
+        assert_eq!(done.cached_tokens, prompt.len() - 1);
+    }
+    let none = iris_runtime::convert(&Registry::new(), &d.0.join("dense"), &d.0.join("x.iris"), q8, |_, _| {});
+    let none = format!("{:#}", none.unwrap_err());
+    assert!(none.contains("no adapter for dense"), "{none}");
 }
 
 /// Regression test: closing the GPU right as other threads finish with it used to hang sometimes.

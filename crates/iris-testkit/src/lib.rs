@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use iris_cpu::CpuModel;
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
-use iris_model::{Adapter, Moe, Plan, PlanBuilder, Score, TensorKind, Token, Unary, Value, blocks};
+use iris_model::{Adapter, Moe, Plan, PlanBuilder, RowPicker, Score, TensorKind, Token, Unary, Value, blocks};
 use iris_store::{Format, Store, Writer, quantize};
 use serde_json::{Value as Json, json};
 use std::{path::Path, sync::Arc};
@@ -43,14 +43,32 @@ fn random_model(
     seed: u64,
 ) -> Result<()> {
     let mut rng = Rng(seed | 1);
-    let kind = |k| if k == TensorKind::Vector { Format::F32 } else { format };
+    let kind = |k| match k {
+        TensorKind::Vector => Format::F32,
+        TensorKind::Table => Format::Rows,
+        TensorKind::Matrix => format,
+    };
     let list: Vec<_> = plan.tensors.iter().map(|t| (t.name.clone(), kind(t.kind), t.rows, t.cols)).collect();
     let mut w = Writer::create(path, config, &list, attachments)?;
     for (_, format, rows, cols) in &list {
         // Keeps activations near 1 through many layers; vectors are scales, so they sit around 1.
         let (size, center) = if *format == Format::F32 { (0.2, 1.0) } else { (1.7 / (*cols as f32).sqrt(), 0.0) };
-        let data: Vec<f32> = (0..rows * cols).map(|_| center + rng.uniform() * size).collect();
-        w.write(&quantize(&data, *rows, *cols, *format)?)?;
+        let parts = if *format == Format::Rows { rows.div_ceil(1 << 18) } else { 1 };
+        for i in 0..parts {
+            let rows = if parts == 1 { *rows } else { (rows - (i << 18)).min(1 << 18) };
+            if parts > 1 {
+                // Too large to generate properly: random integers under one fixed scale.
+                let bytes = format.row_bytes(*cols);
+                let mut data: Vec<u8> =
+                    (0..(rows * bytes).div_ceil(8)).flat_map(|_| rng.bits().to_le_bytes()).collect();
+                data.truncate(rows * bytes);
+                data.chunks_exact_mut(bytes).for_each(|r| r[*cols..].fill(0x14)); // about 0.001
+                w.write_part(&data)?;
+                continue;
+            }
+            let data: Vec<f32> = (0..rows * cols).map(|_| center + rng.uniform() * size).collect();
+            w.write_part(&quantize(&data, rows, *cols, *format)?)?;
+        }
     }
     w.finish()
 }
@@ -183,6 +201,81 @@ impl Adapter for ExampleMoe {
             Ok(blocks::moe(b, x, prefix, spec))
         })
     }
+}
+
+/// Hashes the last tokens into rows of an n-gram table: each head of each n-gram length has its own share
+/// of the table. The numbers come from the config, as every model family derives them differently.
+#[derive(Debug, serde::Deserialize)]
+pub struct NgramPicker {
+    pub multipliers: Vec<i64>,
+    /// Rows per head, in order, `heads` for each length starting with pairs.
+    pub sizes: Vec<i64>,
+    pub heads: usize,
+    /// N-grams don't reach back past this token.
+    pub boundary: u32,
+}
+
+impl RowPicker for NgramPicker {
+    fn pick(&self, recent: &[u32], rows: &mut Vec<u64>) {
+        let last = recent.len() - 1;
+        let mut mixed = (recent[last] as i64).wrapping_mul(self.multipliers[0]);
+        let (mut offset, mut ended) = (0, false);
+        for (n, sizes) in self.sizes.chunks_exact(self.heads).enumerate() {
+            let back = n + 1;
+            ended = ended || back > last || recent[last - back] == self.boundary;
+            let token = if ended { self.boundary } else { recent[last - back] };
+            mixed ^= (token as i64).wrapping_mul(self.multipliers[back]);
+            for &size in sizes {
+                rows.push((offset + mixed.rem_euclid(size)) as u64);
+                offset += size;
+            }
+        }
+    }
+}
+
+/// An n-gram memory layer on its own: looked-up values, gated by the hidden state, then a short
+/// convolution.
+pub struct ExampleEngram;
+impl Adapter for ExampleEngram {
+    fn plan(&self, config: &Json) -> Result<Plan> {
+        let (width, eps) = (size(config, "hidden_size")?, number(config, "rms_norm_eps")? as f32);
+        let picker: NgramPicker = serde_json::from_value(config["ngram"].clone())?;
+        let mut b = PlanBuilder::new(size(config, "vocab_size")?);
+        let x = b.embed("embed", width);
+        let y = engram(&mut b, x, 1, size(config, "table_rows")?, size(config, "table_cols")?, picker, eps);
+        let x = b.add(x, y);
+        let x = b.outputs(x);
+        let logits = b.linear(x, "head", size(config, "vocab_size")?);
+        b.finish(logits)
+    }
+}
+
+/// `streams` is how many equal parts of `x` get a gate of their own.
+pub fn engram(
+    b: &mut PlanBuilder,
+    x: Value,
+    streams: usize,
+    rows: usize,
+    cols: usize,
+    picker: NgramPicker,
+    eps: f32,
+) -> Value {
+    let (width, lengths) = (b.width(x), picker.sizes.len() / picker.heads);
+    let group = width / streams;
+    let e = b.lookup("ple.table", rows, cols, picker.sizes.len(), lengths + 1, Arc::new(picker));
+    let key = b.linear(e, "ple.key_proj.weight", width);
+    let key = b.grouped_rms_norm(key, "ple.norm_key.weight", group, false, eps);
+    let value = b.linear(e, "ple.value_proj.weight", group);
+    let query = b.grouped_rms_norm(x, "ple.norm_query.weight", group, false, eps);
+    let gate = b.group_dot(key, query, streams);
+    let gate = b.scale(gate, 1.0 / (group as f32).sqrt());
+    let gate = b.unary(Unary::SignedSqrt, gate);
+    let gate = b.unary(Unary::Sigmoid, gate);
+    let gated = b.spread(gate, value);
+    let y = b.grouped_rms_norm(gated, "ple.norm_conv.weight", group, false, eps);
+    let y = b.conv(y, "ple.conv1d.weight", 4, lengths + 1);
+    let y = b.unary(Unary::Silu, y);
+    b.add(gated, y)
 }
 
 fn size(config: &Json, key: &str) -> Result<usize> {

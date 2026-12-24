@@ -1,0 +1,21 @@
+#version 460
+// Dot product of two values within each of several equal groups: one number per group.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint group, stride, ystride; };
+layout(binding = 0) readonly buffer A { vec4 a[]; };
+layout(binding = 1) readonly buffer B { vec4 b[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+shared float part[64];
+
+void main() {
+    uint id = gl_LocalInvocationIndex, g = gl_WorkGroupID.x, n = gl_WorkGroupID.y;
+    uint at = (n * stride + g * group) / 4;
+    float s = 0;
+    for (uint i = id; i < group / 4; i += 64) s += dot(a[at + i], b[at + i]);
+    part[id] = s;
+    barrier();
+    if (id != 0) return;
+    s = 0;
+    for (uint i = 0; i < 64; i++) s += part[i];
+    y[n * ystride + g] = s;
+}
