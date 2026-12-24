@@ -5,7 +5,8 @@ machine from the game (LAN in development, cloud in production), so it never com
 game for VRAM or frame time. The Unreal plugin will live in its own repository and talk to Iris
 over the network protocol described here.
 
-Status: design, plus a working kernel test in `spikes/vulkan-kernels`. No engine code yet.
+Status: the dense path works on the GPU, including looped sections and batches that mix sequences. There is no
+server, tokenizer, sampler or converter tool yet. `spikes/vulkan-kernels` is the original kernel test.
 
 ## Decisions
 
@@ -22,14 +23,14 @@ Status: design, plus a working kernel test in `spikes/vulkan-kernels`. No engine
 ## Crates
 
 ```
-iris-server    network protocol, auth, sessions
-iris-runtime   model lifecycle, scheduler, batching, state cache, constrained decoding
-iris-model     adapter API, block library, plan compiler
-iris-store     .iris files, streaming loader, Engram reads
-iris-gpu       Vulkan device, memory, pipelines, kernels
-iris-cpu       reference backend
-iris-convert   safetensors -> .iris command-line tool
-iris-testkit   conformance tests for adapters
+iris-server    planned   network protocol, auth, sessions
+iris-runtime   planned   model lifecycle, scheduler, state cache, constrained decoding
+iris-model     working   adapter API, block library, plan builder
+iris-store     working   .iris files, quantization, safetensors reading; Engram reads planned
+iris-gpu       working   Vulkan device, memory, kernels, executor
+iris-cpu       working   reference backend
+iris-convert   planned   safetensors -> .iris command-line tool
+iris-testkit   working   conformance tests and benchmark
 ```
 
 Dependencies point downward only. Nothing below `iris-model` knows a model's name.
@@ -56,9 +57,12 @@ fn build(cfg: &Config, b: &mut PlanBuilder) {
 }
 ```
 
-The plan is compiled once at load: shapes are fixed, buffers assigned, and commands prepared.
-Features a model doesn't use therefore cost nothing at run time. A `CustomBlock` trait (shader,
-CPU reference, state description) covers layers the library doesn't have.
+Blocks expand into about ten simple operations (`Op`), which are all a backend has to implement. Values that are
+never needed at the same time share a buffer. The commands for each batch shape are recorded once and replayed, so
+a decode step costs the CPU almost nothing. A `CustomBlock` trait for layers the library doesn't have is planned.
+
+Current limits: matrix input widths must be multiples of 32, head sizes multiples of 8 (16 for the fast path), and
+only rotary positions and RMS normalization are built in.
 
 ### Adding a model with a coding agent
 
@@ -164,11 +168,39 @@ Lessons for `iris-gpu` and `.iris`:
 - Reuse each loaded tile across several rows and tokens, but tune the block size per GPU: 4x4 tiles was
   best here and 4x8 was ten times slower.
 
+## Whole-model results
+
+`cargo run --release -p iris-testkit --example bench [q4|q8] [profile]` runs a plain 32-layer decoder with 1.63
+billion random weights. RTX 2060, times include everything from tokens in to logits out:
+
+| | 8-bit | 4-bit |
+|---|---|---|
+| Load, file already in the OS cache | 0.5 s | 0.3 s |
+| Prefill, 2,560 tokens | 2,350 tokens/s | 2,440 tokens/s |
+| Decode, 1 sequence, near the start | 95 tokens/s | 121 tokens/s |
+| Decode, 1 sequence, after 2,560 tokens | 78 tokens/s | 97 tokens/s |
+| Decode, 16 sequences, total | 626 tokens/s | 660 tokens/s |
+| Unload | 0.1 s | 0.1 s |
+
+LFM3-1.7B Q8_0 on Apollo ran at 114 decode and 5,050 prefill on this GPU. It is a different architecture, so this is
+a guide, not a benchmark. Next speed work: fewer waits between small kernels in decode, which matter most at 4 bits,
+and larger prefill batches.
+
+## Correctness
+
+- The CPU backend matches Hugging Face `transformers` on a tiny random model to 3 parts in a million
+  (`tools/make_reference.py` builds the fixture; nothing is downloaded).
+- Both GPUs match the CPU within 0.5% of the typical logit with floating-point inputs, for every operation, 4 and 8
+  bits, looped and not. One-token-at-a-time and mixed-sequence batches are held to the same limit.
+- With 8-bit inputs (the default), the worst logit differs by 5-7% on these tiny random models. What that means for
+  real model quality is **not yet measured**. `Precision::Exact` avoids it but is much slower.
+
 ## GPU support
 
 | GPU | Path | Status |
 |---|---|---|
 | NVIDIA with cooperative matrix | `matmul_int8`, 16x16x32 tiles | Tested (RTX 2060) |
+| NVIDIA with it turned off | `matmul_dot` | Tested (RTX 2060) |
 | AMD RDNA3 and newer | `matmul_int8`, 16x16x16 tiles | Written from the driver source, **not run** |
 | AMD RDNA1, RDNA2 | `matmul_dot` | Not run on AMD |
 | Intel UHD 630 | `matmul_dot` or `matmul_plain` | Tested; correct, but a slow GPU |
@@ -183,15 +215,15 @@ AMD rules, from the RADV driver source [4] unless noted:
 - AMD advises workgroup sizes that are multiples of 64 [6]. `matmul_int8` uses 32, so try larger groups
   once there is an AMD GPU to measure on.
 
-Drivers can claim features they run slowly, so Iris will time the candidate kernels on first start and cache
+Planned: drivers can claim features they run slowly, so Iris will time the candidate kernels on first start and cache
 the fastest choice per GPU and driver.
 
 ## Build order
 
 1. **Kernel test:** done, except for a run on real AMD hardware.
-2. **Dense path:** `iris-gpu`, `iris-cpu`, `.iris`, plan compiler, test kit.
+2. **Dense path:** done, except for the converter tool and a check against a real model.
 3. **First usable server:** batching, lifecycle, baked prefixes, constrained decoding, protocol document.
-4. **Looping, then MoE, then Engram.** The state and plan designs already allow for them.
+4. **MoE, then Engram.** Looping already works; early exit and last-loop caching remain.
 5. **Release:** README with the adapter prompt, cloud container, benchmarks.
 
 ## Sources

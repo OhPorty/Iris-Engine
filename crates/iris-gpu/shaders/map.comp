@@ -1,0 +1,33 @@
+#version 460
+// Element-wise operations. F selects one; the numbers match `map_fn` in model.rs.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint F = 0;
+layout(push_constant) uniform P { uint width, stride, bstride; float by; };
+layout(binding = 0) readonly buffer A { vec4 a[]; };
+layout(binding = 1) readonly buffer B { vec4 b[]; };
+layout(binding = 2) writeonly buffer Y { vec4 y[]; };
+
+vec4 erf4(vec4 x) {
+    vec4 t = 1.0 / (1.0 + 0.3275911 * abs(x));
+    vec4 p = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    return sign(x) * (1.0 - p * exp(-x * x));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x, n = gl_WorkGroupID.y;
+    if (i >= (width + 3) / 4) return;
+    uint at = n * stride / 4 + i;
+    vec4 x = a[at], r;
+    if (F == 0) r = x;
+    // Clamped where the function is already flat, because some drivers overflow inside exp and tanh.
+    else if (F == 1) r = x / (1.0 + exp(clamp(-x, -80.0, 80.0)));
+    else if (F == 2) r = 0.5 * x * (1.0 + erf4(clamp(x * 0.70710678, -9.0, 9.0)));
+    else if (F == 3) r = 0.5 * x * (1.0 + tanh(clamp(0.7978846 * (x + 0.044715 * x * x * x), -20.0, 20.0)));
+    else if (F == 4) r = max(x, 0.0);
+    else if (F == 5) r = x * by;
+    else {
+        vec4 z = b[n * bstride / 4 + i];
+        r = F == 6 ? x + z : x * z;
+    }
+    y[at] = r;
+}

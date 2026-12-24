@@ -1,0 +1,16 @@
+[package]
+name = "iris-gpu"
+description = "Vulkan backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iris-model.workspace = true
+iris-store.workspace = true
+anyhow.workspace = true
+ash.workspace = true
+bytemuck.workspace = true
+
+[build-dependencies]
+shaderc.workspace = true

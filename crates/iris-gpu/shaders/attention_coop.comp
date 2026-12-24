@@ -1,0 +1,103 @@
+#version 460
+// Attention for one head and 16 consecutive tokens of one sequence, on matrix hardware.
+// Same single-pass softmax as attention.comp, 32 positions at a time.
+#pragma use_vulkan_memory_model
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint D = 64; // values per head, a multiple of 16
+layout(push_constant) uniform P { uint stride, heads, kv_heads, ctx, base, list; float scale; };
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer CK { float16_t k[]; };
+layout(binding = 2) readonly buffer CV { float16_t v[]; };
+layout(binding = 3) readonly buffer T { Token tokens[]; };
+layout(binding = 4) writeonly buffer Y { float y[]; };
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ROWS gl_CooperativeMatrixLayoutRowMajor
+#define COLS gl_CooperativeMatrixLayoutColumnMajor
+const uint J = D / 16;
+
+shared float16_t in16[16 * D];
+shared float score[16 * 32];
+shared float16_t weight[16 * 32];
+shared float row[256]; // one factor per token, repeated across the row
+shared float half2[32];
+
+void main() {
+    uint id = gl_LocalInvocationIndex, i = id / 2, side = id % 2; // token row, and which 16 positions
+    uint h = gl_WorkGroupID.x, n = tokens[list + gl_WorkGroupID.y].id;
+    Token t = tokens[n];
+    uint len = t.pos + 16;
+    uint c0 = ((base + t.seq) * kv_heads + h * kv_heads / heads) * ctx * D;
+    uint q0 = n * stride + h * D;
+
+    for (uint a = id; a < 16 * D; a += 32) in16[a] = float16_t(q[q0 + a / D * stride + a % D]);
+    barrier();
+    MA qa[J];
+    ACC o[J];
+    [[unroll]] for (uint j = 0; j < J; j++) {
+        coopMatLoad(qa[j], in16, j * 16, D, ROWS);
+        o[j] = ACC(0.0);
+    }
+    barrier();
+    float top = -1e30, sum = 0;
+    for (uint p0 = 0; p0 < len; p0 += 32) {
+        // The cache is allocated in multiples of 32 positions, so whole tiles are always readable.
+        [[unroll]] for (uint b = 0; b < 2; b++) {
+            ACC s = ACC(0.0);
+            [[unroll]] for (uint j = 0; j < J; j++) {
+                MB kb;
+                coopMatLoad(kb, k, c0 + (p0 + b * 16) * D + j * 16, D, COLS);
+                s = coopMatMulAdd(qa[j], kb, s);
+            }
+            coopMatStore(s, score, b * 16, 32, ROWS);
+        }
+        barrier();
+        uint seen = t.pos + i + 1; // positions this token may look at
+        float s[16], best = -1e30;
+        [[unroll]] for (uint a = 0; a < 16; a++) {
+            uint p = side * 16 + a;
+            s[a] = p0 + p < seen ? score[i * 32 + p] * scale : -1e30;
+            best = max(best, s[a]);
+        }
+        half2[id] = best;
+        barrier();
+        best = max(top, max(half2[i * 2], half2[i * 2 + 1]));
+        float shrink = exp(max(top - best, -80.0)), add = 0;
+        top = best;
+        barrier();
+        [[unroll]] for (uint a = 0; a < 16; a++) {
+            float e = s[a] > -1e29 ? exp(max(s[a] - best, -80.0)) : 0.0;
+            weight[i * 32 + side * 16 + a] = float16_t(e);
+            add += e;
+        }
+        half2[id] = add;
+        [[unroll]] for (uint a = 0; a < 8; a++) row[i * 16 + side * 8 + a] = shrink;
+        barrier();
+        sum = sum * shrink + half2[i * 2] + half2[i * 2 + 1];
+        ACC r;
+        MA w[2];
+        coopMatLoad(r, row, 0, 16, ROWS);
+        coopMatLoad(w[0], weight, 0, 32, ROWS);
+        coopMatLoad(w[1], weight, 16, 32, ROWS);
+        [[unroll]] for (uint j = 0; j < J; j++) {
+            o[j] = o[j] * r;
+            [[unroll]] for (uint b = 0; b < 2; b++) {
+                MB vb;
+                coopMatLoad(vb, v, c0 + (p0 + b * 16) * D + j * 16, D, ROWS);
+                o[j] = coopMatMulAdd(w[b], vb, o[j]);
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint a = 0; a < 8; a++) row[i * 16 + side * 8 + a] = 1.0 / sum;
+    barrier();
+    ACC r;
+    coopMatLoad(r, row, 0, 16, ROWS);
+    [[unroll]] for (uint j = 0; j < J; j++) coopMatStore(o[j] * r, y, q0 + j * 16, stride, ROWS);
+}

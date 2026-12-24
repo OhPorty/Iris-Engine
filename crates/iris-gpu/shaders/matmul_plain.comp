@@ -1,0 +1,35 @@
+#version 460
+// Y = W X for many tokens in floating point, without rounding the input. Slow but exact.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint K, stride, xstride; };
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer S { float16_t s[]; };
+layout(binding = 2) readonly buffer X { vec4 x[]; };
+layout(binding = 3) writeonly buffer Y { float y[]; };
+
+shared vec4 tile[64]; // 16 rows x 4 vec4
+
+void main() {
+    uint id = gl_LocalInvocationIndex;
+    uint row0 = gl_WorkGroupID.x * 16, tok = gl_WorkGroupID.y * 16 + id % 16, r0 = (id / 16) * 4;
+    vec4 acc = vec4(0);
+    for (uint k = 0; k < K; k += 16) {
+        uint r = id / 4, c = id % 4;
+        float sc = float(s[GROUP(row0 + r, k / 32)]);
+#if BITS == 8
+        tile[id] = (vec4(unpack8(int(w[GROUP(row0 + r, k / 32) * 8 + k % 32 / 4 + c]))) * sc);
+#else
+        uint v = w[GROUP(row0 + r, k / 32) * 4 + k % 32 / 8 + c / 2];
+        tile[id] = (vec4(unpack8(int(half4(v, c % 2)))) * sc);
+#endif
+        barrier();
+        for (uint j = 0; j < 4; j++) {
+            vec4 xv = x[(tok * xstride + k) / 4 + j];
+            for (uint q = 0; q < 4; q++) acc[q] += dot(tile[(r0 + q) * 4 + j], xv);
+        }
+        barrier();
+    }
+    for (uint q = 0; q < 4; q++) y[tok * stride + row0 + r0 + q] = acc[q];
+}

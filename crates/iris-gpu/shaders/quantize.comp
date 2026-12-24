@@ -1,0 +1,26 @@
+#version 460
+// Rounds layer inputs to 8 bits, one scale per 32 values, in panel order (see common.glsl).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint K, stride; };
+layout(binding = 0) readonly buffer X { vec4 x[]; };
+layout(binding = 1) writeonly buffer Q { uint q[]; };
+layout(binding = 2) writeonly buffer S { float16_t s[]; };
+
+void main() {
+    uint g = gl_GlobalInvocationID.x, n = gl_WorkGroupID.y;
+    if (g >= K / 32) return;
+    uint at = n * stride / 4 + g * 8, to = GROUP(n, g);
+    vec4 v[8], m = vec4(0);
+    [[unroll]] for (uint i = 0; i < 8; i++) {
+        v[i] = x[at + i];
+        m = max(m, abs(v[i]));
+    }
+    // Rounding through f16 first keeps the scale used here identical to the one stored.
+    float16_t step = float16_t(max(max(m.x, m.y), max(m.z, m.w)) / 127.0);
+    float inv = step > 0.0hf ? 1.0 / float(step) : 0.0;
+    s[to] = step;
+    [[unroll]] for (uint i = 0; i < 8; i++)
+        q[to * 8 + i] = uint(pack32(i8vec4(clamp(round(v[i] * inv), -127.0, 127.0))));
+}

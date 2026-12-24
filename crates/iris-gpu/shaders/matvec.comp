@@ -1,0 +1,47 @@
+#version 460
+// y = W x for one token. W is quantized: BITS-wide ints, one f16 scale per 32 weights.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uint K; };
+layout(binding = 0) readonly buffer W { uvec4 w[]; }; // 16-byte loads matter for bandwidth
+layout(binding = 1) readonly buffer S { float16_t s[]; };
+layout(binding = 2) readonly buffer X { vec4 x[]; };
+layout(binding = 3) writeonly buffer Y { float y[]; };
+
+layout(constant_id = 0) const uint PARTS = 8; // invocations per row
+layout(constant_id = 1) const uint ROWS = 16; // PARTS * ROWS must be 128
+shared float part[128];
+
+void main() {
+    uint id = gl_LocalInvocationIndex;
+    uint row = gl_WorkGroupID.x * ROWS + id % ROWS, part0 = id / ROWS;
+    float acc = 0;
+    // Neighbouring invocations take neighbouring rows of a panel, which are adjacent in memory.
+    for (uint g = part0; g < K / 32; g += PARTS) {
+        float a = 0;
+        uint gi = GROUP(row, g);
+#if BITS == 8
+        [[unroll]] for (uint j = 0; j < 2; j++) {
+            uvec4 v = w[gi * 2 + j];
+            uint p = g * 8 + j * 4;
+            a += dot(vec4(unpack8(int(v.x))), x[p]) + dot(vec4(unpack8(int(v.y))), x[p + 1]);
+            a += dot(vec4(unpack8(int(v.z))), x[p + 2]) + dot(vec4(unpack8(int(v.w))), x[p + 3]);
+        }
+#else
+        uvec4 v = w[gi];
+        [[unroll]] for (uint j = 0; j < 4; j++) {
+            a += dot(vec4(unpack8(int(half4(v[j], 0)))), x[g * 8 + j * 2]);
+            a += dot(vec4(unpack8(int(half4(v[j], 1)))), x[g * 8 + j * 2 + 1]);
+        }
+#endif
+        acc += a * float(s[gi]);
+    }
+    part[id] = acc;
+    barrier();
+    if (part0 == 0) {
+        float t = 0;
+        [[unroll]] for (uint i = 0; i < PARTS; i++) t += part[id + i * ROWS];
+        y[row] = t;
+    }
+}

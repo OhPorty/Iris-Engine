@@ -1,0 +1,16 @@
+#version 460
+// Stores keys or values. Cache layout: [pass][sequence][head][position][head_dim].
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint width, stride, heads, d, ctx, base; };
+layout(binding = 0) readonly buffer X { vec4 x[]; };
+layout(binding = 1) readonly buffer T { Token tokens[]; };
+layout(binding = 2) writeonly buffer C { f16vec4 cache[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x, n = gl_WorkGroupID.y, d4 = d / 4;
+    if (i >= width / 4) return;
+    Token t = tokens[n];
+    cache[(((base + t.seq) * heads + i / d4) * ctx + t.pos) * d4 + i % d4] = f16vec4(x[n * stride / 4 + i]);
+}

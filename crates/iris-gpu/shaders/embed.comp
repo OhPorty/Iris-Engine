@@ -1,0 +1,22 @@
+#version 460
+// Looks up each token's row in a quantized table.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint K, stride; };
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer S { float16_t s[]; };
+layout(binding = 2) readonly buffer T { Token tokens[]; };
+layout(binding = 3) writeonly buffer Y { vec4 y[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x, n = gl_WorkGroupID.y; // i-th group of 4 values
+    if (i >= K / 4) return;
+    uint g = GROUP(tokens[n].id, i / 8);
+#if BITS == 8
+    uint v = w[g * 8 + i % 8];
+#else
+    uint v = half4(w[g * 4 + i % 8 / 2], i % 2);
+#endif
+    y[n * stride / 4 + i] = vec4(unpack8(int(v))) * float(s[g]);
+}

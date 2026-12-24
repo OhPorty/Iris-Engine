@@ -1,0 +1,11 @@
+[package]
+name = "iris-cpu"
+description = "Slow, simple reference backend used to check the GPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iris-model.workspace = true
+iris-store.workspace = true
+anyhow.workspace = true
