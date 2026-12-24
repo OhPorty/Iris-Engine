@@ -1,8 +1,8 @@
 use iris_cpu::CpuModel;
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
-use iris_model::{Adapter, Attention, Loops, Plan, PlanBuilder, TensorKind, Token, Unary, blocks};
+use iris_model::{Adapter, Attention, Loops, Moe, Plan, PlanBuilder, Score, TensorKind, Token, Unary, blocks};
 use iris_store::{Format, SafeTensors, Store, Writer, quantize};
-use iris_testkit::{ExampleDecoder, Report, conformance, difference, random_weights};
+use iris_testkit::{ExampleDecoder, ExampleMoe, Report, conformance, difference, on_gpu, random_weights};
 use serde_json::Value as Json;
 use std::{path::PathBuf, sync::Arc};
 
@@ -28,21 +28,22 @@ impl Drop for Temp {
     }
 }
 
-#[test]
-fn matches_hugging_face() {
+/// Compares every backend with logits saved from Hugging Face transformers.
+fn check_reference(name: &str, adapter: &dyn Adapter) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let want: Json = serde_json::from_slice(&std::fs::read(dir.join("dense.json")).unwrap()).unwrap();
-    let plan = ExampleDecoder.plan(&want["config"]).unwrap();
-    let src = SafeTensors::open(&[dir.join("dense.safetensors")]).unwrap();
-    let file = Temp::new("reference");
-    let list: Vec<_> = plan
-        .tensors
-        .iter()
-        .map(|t| (t.name.clone(), if t.kind == TensorKind::Vector { Format::F32 } else { Format::Q8 }, t.rows, t.cols))
-        .collect();
+    let want: Json = serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).unwrap()).unwrap();
+    let plan = adapter.plan(&want["config"]).unwrap();
+    let src = SafeTensors::open(&[dir.join(format!("{name}.safetensors"))]).unwrap();
+    let file = Temp::new(name);
+    let format = |k| if k == TensorKind::Vector { Format::F32 } else { Format::Q8 };
+    let list: Vec<_> = plan.tensors.iter().map(|t| (t.name.clone(), format(t.kind), t.rows, t.cols)).collect();
     let mut w = Writer::create(&file.0, want["config"].clone(), &list, &[]).unwrap();
-    for (name, format, rows, cols) in &list {
-        w.write(&quantize(&src.read_f32(name).unwrap(), *rows, *cols, *format).unwrap()).unwrap();
+    for t in &plan.tensors {
+        let values = match t.stack {
+            Some((count, rows)) => src.read_stack(&t.name, count, rows, t.cols),
+            None => src.read_f32(&t.name),
+        };
+        w.write(&quantize(&values.unwrap(), t.rows, t.cols, format(t.kind)).unwrap()).unwrap();
     }
     w.finish().unwrap();
     let store = Store::open(&file.0).unwrap();
@@ -51,20 +52,59 @@ fn matches_hugging_face() {
     let batch: Vec<_> =
         ids.iter().enumerate().map(|(i, &id)| Token { id, seq: 0, pos: i as u32, logits: true }).collect();
 
-    let cpu = difference(&logits, &CpuModel::load(plan.clone(), &store, 1, 64).unwrap().forward(&batch, None).unwrap());
-    println!("CPU: {cpu:.1e}");
-    assert!(cpu < 1e-4, "CPU differs from the reference by {cpu}");
+    let mut cpu = CpuModel::load(plan.clone(), &store, 1, 64).unwrap();
+    let d = difference(&logits, &cpu.forward(&batch, None).unwrap());
+    println!("{name} CPU: {d:.1e}");
+    assert!(d < 1e-4, "CPU differs from the reference by {d}");
     for gpu in gpus() {
         for (precision, limit) in [(Precision::Exact, 0.005), (Precision::Fast, 0.1)] {
             let o = Options { seqs: 1, ctx: 64, batch: 64, precision, ..Default::default() };
-            let d = difference(
-                &logits,
-                &GpuModel::load(&gpu, plan.clone(), &store, o).unwrap().forward(&batch, None).unwrap(),
-            );
-            println!("{} {precision:?}: {d:.1e}", gpu.caps.name);
+            let mut m = GpuModel::load(&gpu, plan.clone(), &store, o).unwrap();
+            let got = m.forward(&batch, None).unwrap();
+            let mut rows: Vec<_> = (0..40).map(|i| difference(&logits[i..=i], &got[i..=i])).collect();
+            rows.sort_by(f32::total_cmp);
+            // Random routers have near ties, so rounded inputs send a few tokens to other experts.
+            let d = if precision == Precision::Fast && name == "moe" { rows[31] } else { rows[39] };
+            println!("{name} {} {precision:?}: {d:.1e}, worst {:.1e}", gpu.caps.name, rows[39]);
             assert!(d < limit, "{} {precision:?} differs from the reference by {d}", gpu.caps.name);
         }
     }
+}
+
+#[test]
+fn dense_matches_hugging_face() {
+    on_gpu(|| {
+        check_reference("dense", &ExampleDecoder);
+    })
+}
+
+#[test]
+fn moe_matches_hugging_face() {
+    on_gpu(|| {
+        check_reference("moe", &ExampleMoe);
+    })
+}
+
+/// Routing details the reference model doesn't cover.
+#[test]
+fn experts_agree() {
+    on_gpu(|| {
+        for (experts, top_k, score, normalize) in
+            [(100, 3, Score::Softmax, false), (5, 5, Score::Sigmoid, false), (24, 1, Score::Sigmoid, true)]
+        {
+            let mut b = PlanBuilder::new(200);
+            let x = b.embed("embed", 96);
+            let h = b.rms_norm(x, "norm", 1e-6);
+            let spec = Moe { experts, top_k, hidden: 160, f: Unary::Gelu, score, normalize };
+            // One layer only: random routers are full of near ties, so rounding in one layer would send
+            // tokens to different experts in the next, which says nothing about the kernels.
+            let h = blocks::moe(&mut b, h, "moe", spec);
+            let x = b.add(x, h);
+            let x = b.outputs(x);
+            let logits = b.linear(x, "embed", 200);
+            check(&format!("moe-{experts}"), &b.finish(logits).unwrap(), None);
+        }
+    })
 }
 
 fn check(name: &str, plan: &Plan, loops: Option<usize>) {
@@ -91,7 +131,14 @@ fn everything(loops: Option<Loops>) -> Plan {
             let h = b.rms_norm(x, &format!("{i}.n1"), 1e-6);
             // Head sizes that do and don't suit matrix hardware, and one wider than 64.
             let (heads, head_dim) = [(6, 16), (4, 24), (2, 80), (4, 72)][i];
-            let a = blocks::RotaryAttention { heads, kv_heads: 2, head_dim, theta: 1e4, qkv_bias: i % 2 == 1 };
+            let a = blocks::RotaryAttention {
+                heads,
+                kv_heads: 2,
+                head_dim,
+                theta: 1e4,
+                qkv_bias: i % 2 == 1,
+                qk_norm: (i > 1).then_some(1e-6),
+            };
             let h = blocks::rotary_attention(b, h, &format!("{i}.attn"), &a);
             let h = b.mul_vector(h, &format!("{i}.scale"));
             x = b.add(x, h);
@@ -112,66 +159,81 @@ fn everything(loops: Option<Loops>) -> Plan {
 
 #[test]
 fn every_operation_agrees() {
-    check("everything", &everything(None), None);
+    on_gpu(|| {
+        check("everything", &everything(None), None);
+    })
 }
 
 #[test]
 fn looped_models_agree() {
-    let plan = everything(Some(Loops { min: 1, max: 3, default: 2 }));
-    check("looped", &plan, Some(1));
-    check("looped", &plan, Some(3));
+    on_gpu(|| {
+        let plan = everything(Some(Loops { min: 1, max: 3, default: 2 }));
+        check("looped", &plan, Some(1));
+        check("looped", &plan, Some(3));
+    })
 }
 
 /// Looping twice must equal writing the layers out twice with the same weights.
 #[test]
 fn looping_equals_unrolling() {
-    let layer = |b: &mut PlanBuilder, x| {
-        let a = blocks::RotaryAttention { heads: 2, kv_heads: 1, head_dim: 16, theta: 1e4, qkv_bias: false };
-        let h = blocks::rotary_attention(b, x, "attn", &a);
-        let y = b.add(x, h);
-        b.rms_norm(y, "norm", 1e-6)
-    };
-    let build = |looped: bool| {
-        let mut b = PlanBuilder::new(64);
-        let x = b.embed("embed", 32);
-        let x = if looped {
-            b.repeat(Loops { min: 1, max: 4, default: 2 }, x, layer)
-        } else {
-            let x = layer(&mut b, x);
-            layer(&mut b, x)
+    on_gpu(|| {
+        let layer = |b: &mut PlanBuilder, x| {
+            let a = blocks::RotaryAttention {
+                heads: 2,
+                kv_heads: 1,
+                head_dim: 16,
+                theta: 1e4,
+                qkv_bias: false,
+                qk_norm: None,
+            };
+            let h = blocks::rotary_attention(b, x, "attn", &a);
+            let y = b.add(x, h);
+            b.rms_norm(y, "norm", 1e-6)
         };
-        let x = b.outputs(x);
-        let logits = b.linear(x, "embed", 64);
-        b.finish(logits).unwrap()
-    };
-    let (a, b) = (build(true), build(false));
-    let file = Temp::new("unroll");
-    random_weights(&a, &file.0, Format::Q8, 9).unwrap();
-    let store = Store::open(&file.0).unwrap();
-    let batch = iris_testkit::prompt(&mut iris_testkit::Rng(3), 64, 0, 20);
-    let run = |p: &Plan| CpuModel::load(p.clone(), &store, 1, 32).unwrap().forward(&batch, None).unwrap();
-    assert!(difference(&run(&a), &run(&b)) < 1e-6);
+        let build = |looped: bool| {
+            let mut b = PlanBuilder::new(64);
+            let x = b.embed("embed", 32);
+            let x = if looped {
+                b.repeat(Loops { min: 1, max: 4, default: 2 }, x, layer)
+            } else {
+                let x = layer(&mut b, x);
+                layer(&mut b, x)
+            };
+            let x = b.outputs(x);
+            let logits = b.linear(x, "embed", 64);
+            b.finish(logits).unwrap()
+        };
+        let (a, b) = (build(true), build(false));
+        let file = Temp::new("unroll");
+        random_weights(&a, &file.0, Format::Q8, 9).unwrap();
+        let store = Store::open(&file.0).unwrap();
+        let batch = iris_testkit::prompt(&mut iris_testkit::Rng(3), 64, 0, 20);
+        let run = |p: &Plan| CpuModel::load(p.clone(), &store, 1, 32).unwrap().forward(&batch, None).unwrap();
+        assert!(difference(&run(&a), &run(&b)) < 1e-6);
+    })
 }
 
 #[test]
 fn mistakes_are_reported() {
-    let mut b = PlanBuilder::new(64);
-    let x = b.embed("embed", 32);
-    let bad = Attention { heads: 3, kv_heads: 1, head_dim: 16, scale: 1.0 };
-    b.attention(x, x, x, bad);
-    assert!(b.finish(x).unwrap_err().to_string().contains("attention"));
+    on_gpu(|| {
+        let mut b = PlanBuilder::new(64);
+        let x = b.embed("embed", 32);
+        let bad = Attention { heads: 3, kv_heads: 1, head_dim: 16, scale: 1.0 };
+        b.attention(x, x, x, bad);
+        assert!(b.finish(x).unwrap_err().to_string().contains("attention"));
 
-    let plan = everything(Some(Loops { min: 1, max: 3, default: 2 }));
-    let file = Temp::new("mistakes");
-    random_weights(&plan, &file.0, Format::Q8, 5).unwrap();
-    let store = Store::open(&file.0).unwrap();
-    let gpu = Gpu::open(None).unwrap();
-    let mut m = GpuModel::load(&gpu, plan, &store, Options { ctx: 8, ..Default::default() }).unwrap();
-    let ok = Token { id: 1, seq: 0, pos: 0, logits: true };
-    assert!(m.forward(&[Token { id: 9999, ..ok }], None).is_err());
-    assert!(m.forward(&[Token { seq: 1, ..ok }], None).is_err());
-    assert!(m.forward(&[Token { pos: 8, ..ok }], None).is_err());
-    assert!(m.forward(&[ok], Some(4)).is_err());
-    // An error must not break later requests.
-    assert_eq!(m.forward(&[ok], None).unwrap().len(), 1);
+        let plan = everything(Some(Loops { min: 1, max: 3, default: 2 }));
+        let file = Temp::new("mistakes");
+        random_weights(&plan, &file.0, Format::Q8, 5).unwrap();
+        let store = Store::open(&file.0).unwrap();
+        let gpu = Gpu::open(None).unwrap();
+        let mut m = GpuModel::load(&gpu, plan, &store, Options { ctx: 8, ..Default::default() }).unwrap();
+        let ok = Token { id: 1, seq: 0, pos: 0, logits: true };
+        assert!(m.forward(&[Token { id: 9999, ..ok }], None).is_err());
+        assert!(m.forward(&[Token { seq: 1, ..ok }], None).is_err());
+        assert!(m.forward(&[Token { pos: 8, ..ok }], None).is_err());
+        assert!(m.forward(&[ok], Some(4)).is_err());
+        // An error must not break later requests.
+        assert_eq!(m.forward(&[ok], None).unwrap().len(), 1);
+    })
 }

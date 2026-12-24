@@ -1,0 +1,23 @@
+#version 460
+// Lays out slots expert by expert and sets the size of every dispatch that follows. Turns the count of
+// each expert into its first slot.
+#extension GL_GOOGLE_include_directive : require
+#include "moe.glsl"
+layout(local_size_x = 1) in;
+layout(push_constant) uniform P { uint experts, by_slot; uint x[6]; }; // by_slot: bit i set if y counts slots
+layout(binding = 0) buffer Me { uint meta[]; };
+layout(binding = 1) writeonly buffer Ti { uint tiles[]; }; // which expert each tile belongs to
+
+void main() {
+    uint tile = 0;
+    for (uint e = 0; e < experts; e++) {
+        uint n = (meta[ARGS + e] + 15) / 16;
+        meta[ARGS + e] = tile * 16;
+        for (uint i = 0; i < n; i++) tiles[tile++] = e;
+    }
+    for (uint i = 0; i < 6; i++) {
+        meta[i * 4] = x[i];
+        meta[i * 4 + 1] = (by_slot >> i & 1) == 1 ? tile * 16 : tile;
+        meta[i * 4 + 2] = 1;
+    }
+}

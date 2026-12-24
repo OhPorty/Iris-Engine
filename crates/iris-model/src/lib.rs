@@ -35,6 +35,17 @@ pub struct TensorSpec {
     pub kind: TensorKind,
     pub rows: usize,
     pub cols: usize,
+    /// For experts: how many equal matrices are stacked in here, and the rows of each. Each one is
+    /// padded to a multiple of 64 rows. The name contains `{}` where the expert's number goes, unless
+    /// the model stores them as one three-dimensional tensor.
+    pub stack: Option<(usize, usize)>,
+}
+
+impl TensorSpec {
+    /// Rows from the start of one stacked matrix to the next.
+    pub fn stack_step(&self) -> usize {
+        self.stack.map_or(self.rows, |(n, _)| self.rows / n)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,8 +77,40 @@ pub struct Attention {
     pub scale: f32,
 }
 
+/// How router scores become the weights of the chosen experts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Score {
+    /// Softmax over all experts.
+    Softmax,
+    Sigmoid,
+}
+
+/// A mixture of experts: gated feed-forward layers of which each token uses only the best few.
+#[derive(Clone, Copy, Debug)]
+pub struct Moe {
+    pub experts: usize,
+    /// Experts per token.
+    pub top_k: usize,
+    /// Width inside each expert.
+    pub hidden: usize,
+    pub f: Unary,
+    pub score: Score,
+    /// Rescale the chosen experts' weights to add up to 1.
+    pub normalize: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum Op {
+    /// `scores` holds one router score per expert.
+    Moe {
+        x: Value,
+        scores: Value,
+        gate: Tensor,
+        up: Tensor,
+        down: Tensor,
+        spec: Moe,
+        out: Value,
+    },
     Embed {
         table: Tensor,
         out: Value,
@@ -77,9 +120,11 @@ pub enum Op {
         w: Tensor,
         out: Value,
     },
+    /// Normalizes each `group` of values on its own. `scale` covers the whole width or one group.
     RmsNorm {
         x: Value,
         scale: Tensor,
+        group: usize,
         eps: f32,
         out: Value,
     },
@@ -132,6 +177,7 @@ impl Op {
     pub fn out(&self) -> Value {
         match *self {
             Op::Embed { out, .. }
+            | Op::Moe { out, .. }
             | Op::Linear { out, .. }
             | Op::RmsNorm { out, .. }
             | Op::Rope { out, .. }
@@ -154,6 +200,7 @@ impl Op {
             | Op::VectorOp { x, .. }
             | Op::Scale { x, .. }
             | Op::Outputs { x, .. } => vec![x],
+            Op::Moe { x, scores, .. } => vec![x, scores],
             Op::Attention { q, k, v, .. } => vec![q, k, v],
             Op::Binary { a, b, .. } => vec![a, b],
         }
@@ -267,7 +314,7 @@ impl PlanBuilder {
             self.check(same, || format!("tensor {name} is used with two different shapes"));
             return Tensor(i);
         }
-        self.tensors.push(TensorSpec { name: name.into(), kind, rows, cols });
+        self.tensors.push(TensorSpec { name: name.into(), kind, rows, cols, stack: None });
         Tensor(self.tensors.len() - 1)
     }
 
@@ -289,9 +336,36 @@ impl PlanBuilder {
     }
 
     pub fn rms_norm(&mut self, x: Value, name: &str, eps: f32) -> Value {
-        let scale = self.tensor(name, TensorKind::Vector, 1, self.width(x));
-        let out = self.value(self.width(x));
-        self.ops.push(Op::RmsNorm { x, scale, eps, out });
+        self.grouped_rms_norm(x, name, self.width(x), false, eps)
+    }
+
+    /// Normalizes every `group` values separately, such as each attention head. With `shared`, one
+    /// group's worth of scales is used for all of them.
+    pub fn grouped_rms_norm(&mut self, x: Value, name: &str, group: usize, shared: bool, eps: f32) -> Value {
+        let w = self.width(x);
+        let ok = group > 0 && group % 4 == 0 && w % group == 0;
+        self.check(ok, || format!("{name}: groups of {group} don't fit width {w}"));
+        let scale = self.tensor(name, TensorKind::Vector, 1, if shared { group } else { w });
+        let out = self.value(w);
+        self.ops.push(Op::RmsNorm { x, scale, group, eps, out });
+        out
+    }
+
+    /// Runs each token through its best experts. `names` are the gate, up and down projections, with
+    /// `{}` in place of the expert's number.
+    pub fn moe(&mut self, x: Value, scores: Value, names: [&str; 3], spec: Moe) -> Value {
+        let (w, h, s) = (self.width(x), spec.hidden, self.width(scores));
+        let ok = spec.top_k > 0 && spec.top_k <= spec.experts.min(64) && s == spec.experts && spec.experts <= 4096;
+        self.check(ok, || format!("moe: {s} router scores don't fit {spec:?}"));
+        self.check(w % 32 == 0 && h % 32 == 0, || format!("moe: widths {w} and {h} must be multiples of 32"));
+        let mut stacked = |name: &str, rows: usize, cols: usize| {
+            let t = self.tensor(name, TensorKind::Matrix, spec.experts * rows.next_multiple_of(64), cols);
+            self.tensors[t.0].stack = Some((spec.experts, rows));
+            t
+        };
+        let (gate, up, down) = (stacked(names[0], h, w), stacked(names[1], h, w), stacked(names[2], w, h));
+        let out = self.value(w);
+        self.ops.push(Op::Moe { x, scores, gate, up, down, spec, out });
         out
     }
 

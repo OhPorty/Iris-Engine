@@ -4,12 +4,18 @@
 #extension GL_EXT_integer_dot_product : require
 #include "common.glsl"
 layout(local_size_x = 64) in;
-layout(push_constant) uniform P { uint K, stride; };
+layout(push_constant) uniform P { uint K, stride, expert_rows; };
 layout(binding = 0) readonly buffer W { uvec4 w[]; };
 layout(binding = 1) readonly buffer S { float16_t s[]; };
 layout(binding = 2) readonly buffer X { uvec4 x[]; };
 layout(binding = 3) writeonly buffer Y { float y[]; };
 layout(binding = 4) readonly buffer XS { float16_t xs[]; };
+#ifdef MOE
+layout(binding = 5) readonly buffer Ti { uint tiles[]; }; // expert of each 16-slot tile
+#define FIRST_ROW (tiles[gl_WorkGroupID.y] * expert_rows)
+#else
+#define FIRST_ROW 0
+#endif
 
 shared uvec4 wt[32], xt[32]; // 16 rows / tokens x 32 bytes
 shared float ws[16], ts[16];
@@ -21,7 +27,7 @@ int dot16(uvec4 a, uvec4 b) {
 
 void main() {
     uint id = gl_LocalInvocationIndex, i = id / 2 % 16, h = id % 2;
-    uint row0 = gl_WorkGroupID.x * 16, tok0 = gl_WorkGroupID.y * 16;
+    uint out0 = gl_WorkGroupID.x * 16, row0 = FIRST_ROW + out0, tok0 = gl_WorkGroupID.y * 16;
     uint t = id % 16, r0 = (id / 16) * 4;
     vec4 acc = vec4(0);
     for (uint g = 0; g < K / 32; g++) {
@@ -51,5 +57,5 @@ void main() {
         acc += vec4(c) * sc * ts[t];
         barrier();
     }
-    [[unroll]] for (uint q = 0; q < 4; q++) y[(tok0 + t) * stride + row0 + r0 + q] = acc[q];
+    [[unroll]] for (uint q = 0; q < 4; q++) y[(tok0 + t) * stride + out0 + r0 + q] = acc[q];
 }

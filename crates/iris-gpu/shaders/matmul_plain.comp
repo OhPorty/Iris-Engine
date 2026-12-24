@@ -3,17 +3,23 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 layout(local_size_x = 64) in;
-layout(push_constant) uniform P { uint K, stride, xstride; };
+layout(push_constant) uniform P { uint K, stride, xstride, expert_rows; };
 layout(binding = 0) readonly buffer W { uint w[]; };
 layout(binding = 1) readonly buffer S { float16_t s[]; };
 layout(binding = 2) readonly buffer X { vec4 x[]; };
 layout(binding = 3) writeonly buffer Y { float y[]; };
+#ifdef MOE
+layout(binding = 5) readonly buffer Ti { uint tiles[]; }; // expert of each 16-slot tile
+#define FIRST_ROW (tiles[gl_WorkGroupID.y] * expert_rows)
+#else
+#define FIRST_ROW 0
+#endif
 
 shared vec4 tile[64]; // 16 rows x 4 vec4
 
 void main() {
     uint id = gl_LocalInvocationIndex;
-    uint row0 = gl_WorkGroupID.x * 16, tok = gl_WorkGroupID.y * 16 + id % 16, r0 = (id / 16) * 4;
+    uint out0 = gl_WorkGroupID.x * 16, row0 = FIRST_ROW + out0, tok = gl_WorkGroupID.y * 16 + id % 16, r0 = (id / 16) * 4;
     vec4 acc = vec4(0);
     for (uint k = 0; k < K; k += 16) {
         uint r = id / 4, c = id % 4;
@@ -31,5 +37,5 @@ void main() {
         }
         barrier();
     }
-    for (uint q = 0; q < 4; q++) y[tok * stride + row0 + r0 + q] = acc[q];
+    for (uint q = 0; q < 4; q++) y[tok * stride + out0 + r0 + q] = acc[q];
 }

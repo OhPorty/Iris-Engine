@@ -374,7 +374,11 @@ impl Engine {
             };
             let _ = opened.send(Ok(gpu.caps.name.clone()));
             let (shared, tx) = (worker_shared, worker_tx);
-            Worker { gpu, shared, tx, models: HashMap::new(), next_load: 0, loaders: vec![] }.run(rx)
+            let (work, jobs) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+            let run = move || jobs.into_iter().for_each(|job| job());
+            let loader = thread::Builder::new().name("iris-loader".into()).spawn(run).expect("starting a thread");
+            let loader = Some((work, loader));
+            Worker { gpu, shared, tx, models: HashMap::new(), next_load: 0, loader }.run(rx)
         })?;
         let gpu_name = result.recv().context("the engine thread died")??;
         let stop = StopOnDrop(tx.clone(), Mutex::new(Some(t)));
@@ -782,7 +786,8 @@ struct Worker {
     tx: mpsc::Sender<Cmd>,
     models: HashMap<String, Model>,
     next_load: u64,
-    loaders: Vec<thread::JoinHandle<()>>,
+    /// Loads models one at a time. A single long-lived thread, for the reason given in `run`.
+    loader: Option<(mpsc::Sender<Box<dyn FnOnce() + Send>>, thread::JoinHandle<()>)>,
 }
 
 impl Worker {
@@ -791,11 +796,11 @@ impl Worker {
         for m in self.models.values_mut() {
             m.fail_all(ErrorCode::Internal, "the server is shutting down");
         }
-        // NVIDIA's driver can deadlock if the device is closed while a thread that used it is still
-        // exiting. So this thread opened it, outlives every loader, and closes it here.
-        for t in self.loaders.drain(..) {
-            let _ = t.join();
-        }
+        // NVIDIA's driver can deadlock when a thread that used the device exits while another opens or
+        // closes one. So this thread opened it, outlives the only other thread, and closes it here.
+        let (work, thread) = self.loader.take().unwrap();
+        drop(work);
+        let _ = thread.join();
     }
 
     fn serve(&mut self, rx: &mpsc::Receiver<Cmd>) {
@@ -955,8 +960,7 @@ impl Worker {
         let (gpu, shared, info, tx, store) =
             (self.gpu.clone(), self.shared.clone(), m.info.clone(), self.tx.clone(), m.store.clone());
         let name = name.to_string();
-        self.loaders.retain(|t| !t.is_finished());
-        self.loaders.push(thread::spawn(move || {
+        let work = Box::new(move || {
             let mut out = Loaded { fingerprint: String::new(), store, hot: Ok(None) };
             out.hot = (|| {
                 let c = &shared.config;
@@ -984,7 +988,8 @@ impl Worker {
             }
             drop(gpu);
             let _ = tx.send(Cmd::Loaded(name, id, out));
-        }));
+        });
+        self.loader.as_ref().unwrap().0.send(work).expect("the loader thread never stops early");
     }
 
     fn loaded(&mut self, name: &str, id: u64, l: Loaded) {

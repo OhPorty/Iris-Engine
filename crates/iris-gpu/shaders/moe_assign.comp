@@ -1,0 +1,17 @@
+#version 460
+// Gives every (token, expert) pair its slot.
+#extension GL_GOOGLE_include_directive : require
+#include "moe.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint count, k; };
+layout(binding = 0) buffer Pa { Pair pairs[]; };
+layout(binding = 1) buffer Me { uint meta[]; };
+layout(binding = 2) writeonly buffer So { uint source[]; }; // token in each slot; NONE if empty
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    uint slot = atomicAdd(meta[ARGS + pairs[i].expert], 1);
+    pairs[i].slot = slot;
+    source[slot] = i / k;
+}

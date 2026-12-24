@@ -1,19 +1,20 @@
 #version 460
+// Normalizes each group of values on its own: a whole row, or each attention head.
 layout(local_size_x = 64) in;
-layout(push_constant) uniform P { uint width, stride; float eps; };
+layout(push_constant) uniform P { uint group, stride, scales; float eps; }; // scales: length of s
 layout(binding = 0) readonly buffer X { vec4 x[]; };
 layout(binding = 1) readonly buffer S { vec4 s[]; };
 layout(binding = 2) writeonly buffer Y { vec4 y[]; };
 shared float part[64];
 
 void main() {
-    uint id = gl_LocalInvocationIndex, base = gl_WorkGroupID.x * stride / 4;
+    uint id = gl_LocalInvocationIndex, at = gl_WorkGroupID.x * group / 4, base = gl_WorkGroupID.y * stride / 4 + at;
     float sum = 0;
-    for (uint i = id; i < width / 4; i += 64) sum += dot(x[base + i], x[base + i]);
+    for (uint i = id; i < group / 4; i += 64) sum += dot(x[base + i], x[base + i]);
     part[id] = sum;
     barrier();
     sum = 0;
     for (uint i = 0; i < 64; i++) sum += part[i];
-    float k = inversesqrt(sum / float(width) + eps);
-    for (uint i = id; i < width / 4; i += 64) y[base + i] = x[base + i] * k * s[i];
+    float k = inversesqrt(sum / float(group) + eps);
+    for (uint i = id; i < group / 4; i += 64) y[base + i] = x[base + i] * k * s[(at + i) % (scales / 4)];
 }

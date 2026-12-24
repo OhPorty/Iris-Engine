@@ -48,6 +48,29 @@ impl SafeTensors {
         self.tensors.get(name).map(|t| t.shape.as_slice())
     }
 
+    /// Reads `count` equal matrices as one, padding each to a multiple of 64 rows. They are stored
+    /// either separately, with `{}` in `name` standing for their number, or as one 3-D tensor.
+    pub fn read_stack(&self, name: &str, count: usize, rows: usize, cols: usize) -> Result<Vec<f32>> {
+        let step = rows.next_multiple_of(crate::ROW_ALIGN) * cols;
+        let mut out = vec![0.0; count * step];
+        if name.contains("{}") {
+            for (i, to) in out.chunks_exact_mut(step).enumerate() {
+                let name = name.replace("{}", &i.to_string());
+                let shape = self.shape(&name).with_context(|| format!("the model has no tensor {name}"))?;
+                ensure!(shape == [rows, cols], "{name} has shape {shape:?}, the adapter expects {:?}", [rows, cols]);
+                to[..rows * cols].copy_from_slice(&self.read_f32(&name)?);
+            }
+        } else {
+            let shape = self.shape(name).with_context(|| format!("the model has no tensor {name}"))?;
+            ensure!(shape == [count, rows, cols], "{name} has shape {shape:?}, expected {:?}", [count, rows, cols]);
+            let all = self.read_f32(name)?;
+            for (to, from) in out.chunks_exact_mut(step).zip(all.chunks_exact(rows * cols)) {
+                to[..rows * cols].copy_from_slice(from);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
         let t = self.tensors.get(name).with_context(|| format!("tensor {name} is missing"))?;
         let mut raw = vec![0; (t.end - t.start) as usize];

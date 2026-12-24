@@ -1,8 +1,9 @@
 //! Measures whole-model speed with random weights: `cargo run --release --example bench [q4|q8]`.
-//! The model is a plain 32-layer decoder with about 1.65 billion parameters.
+//! The model is a plain 32-layer decoder with about 1.65 billion parameters, or with `moe`, 16 layers
+//! of 32 experts, 4 per token, with about 3.6 billion.
 use anyhow::Result;
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
-use iris_model::{PlanBuilder, Token, Unary, blocks};
+use iris_model::{Moe, PlanBuilder, Score, Token, Unary, blocks};
 use iris_store::{Format, Store};
 use std::time::Instant;
 
@@ -10,13 +11,21 @@ fn main() -> Result<()> {
     let q4 = std::env::args().any(|a| a == "q4");
     let mut b = PlanBuilder::new(65536);
     let mut x = b.embed("embed", 2048);
-    let a = blocks::RotaryAttention { heads: 32, kv_heads: 8, head_dim: 64, theta: 1e6, qkv_bias: false };
-    for i in 0..32 {
+    let a =
+        blocks::RotaryAttention { heads: 32, kv_heads: 8, head_dim: 64, theta: 1e6, qkv_bias: false, qk_norm: None };
+    let moe = std::env::args().any(|a| a == "moe");
+    for i in 0..if moe { 16 } else { 32 } {
         let h = b.rms_norm(x, &format!("{i}.n1"), 1e-5);
         let h = blocks::rotary_attention(&mut b, h, &format!("{i}.attn"), &a);
         x = b.add(x, h);
         let h = b.rms_norm(x, &format!("{i}.n2"), 1e-5);
-        let h = blocks::gated_ffn(&mut b, h, &format!("{i}.ffn"), 5888, Unary::Silu);
+        let h = if moe {
+            let spec =
+                Moe { experts: 32, top_k: 4, hidden: 1024, f: Unary::Silu, score: Score::Softmax, normalize: true };
+            blocks::moe(&mut b, h, &format!("{i}.moe"), spec)
+        } else {
+            blocks::gated_ffn(&mut b, h, &format!("{i}.ffn"), 5888, Unary::Silu)
+        };
         x = b.add(x, h);
     }
     let x = b.outputs(x);
@@ -26,7 +35,8 @@ fn main() -> Result<()> {
     let params: usize = plan.tensors.iter().map(|t| t.rows * t.cols).sum();
 
     let format = if q4 { Format::Q4 } else { Format::Q8 };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/bench-{format:?}.iris"));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../target/bench-{}{format:?}.iris", if moe { "moe-" } else { "" }));
     if Store::open(&path).is_err() {
         println!("writing random weights...");
         iris_testkit::random_weights(&plan, &path, format, 1)?;

@@ -10,12 +10,18 @@ layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint T = 4;   // 16-token tiles per workgroup
 layout(constant_id = 1) const uint R = 4;   // 16-row tiles per workgroup
 layout(constant_id = 2) const uint KT = 32; // tile depth: 32 on NVIDIA, 16 on AMD
-layout(push_constant) uniform P { uint K, stride; }; // stride: values per output row
+layout(push_constant) uniform P { uint K, stride, expert_rows; }; // stride: values per output row
 layout(binding = 0) readonly buffer W { uint w[]; };
 layout(binding = 1) readonly buffer S { float16_t s[]; };
 layout(binding = 2) readonly buffer X { uint x[]; };
 layout(binding = 3) writeonly buffer Y { float y[]; };
 layout(binding = 4) readonly buffer XS { float16_t xs[]; };
+#ifdef MOE
+layout(binding = 5) readonly buffer Ti { uint tiles[]; }; // expert of each 16-slot tile
+#define FIRST_ROW (tiles[gl_WorkGroupID.y] * expert_rows)
+#else
+#define FIRST_ROW 0
+#endif
 
 #define F32 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define F16 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
@@ -30,7 +36,7 @@ shared uint wt[128 * R];
 
 void main() {
     uint id = gl_LocalInvocationIndex;
-    uint row0 = gl_WorkGroupID.x * 16 * R, tok0 = gl_WorkGroupID.y * 16 * T;
+    uint out0 = gl_WorkGroupID.x * 16 * R, row0 = FIRST_ROW + out0, tok0 = gl_WorkGroupID.y * 16 * T;
     uint i = id / 2, j0 = (id % 2) * 8;
     F32 acc[R * T];
     [[unroll]] for (uint q = 0; q < R * T; q++) acc[q] = F32(0.0);
@@ -82,6 +88,6 @@ void main() {
     }
     [[unroll]] for (uint r = 0; r < R; r++)
         [[unroll]] for (uint t = 0; t < T; t++)
-            coopMatStore(acc[r * T + t], y, (tok0 + t * 16) * stride + row0 + r * 16, stride,
+            coopMatStore(acc[r * T + t], y, (tok0 + t * 16) * stride + out0 + r * 16, stride,
                          gl_CooperativeMatrixLayoutColumnMajor);
 }

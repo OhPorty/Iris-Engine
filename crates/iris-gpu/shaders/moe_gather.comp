@@ -1,0 +1,15 @@
+#version 460
+// Copies each token's values into its slots. Empty slots become zero.
+#extension GL_GOOGLE_include_directive : require
+#include "moe.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint width, stride; };
+layout(binding = 0) readonly buffer X { vec4 x[]; };
+layout(binding = 1) readonly buffer So { uint source[]; };
+layout(binding = 2) writeonly buffer Y { vec4 y[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x, s = gl_WorkGroupID.y;
+    if (i >= width / 4) return;
+    y[s * stride / 4 + i] = source[s] == NONE ? vec4(0) : x[source[s] * stride / 4 + i];
+}

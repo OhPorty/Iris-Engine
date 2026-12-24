@@ -36,8 +36,6 @@ pub struct Gpu {
     max_binding: u64,
     /// Nanoseconds per timestamp tick.
     pub(crate) tick: f64,
-    inst: ash::Instance,
-    _entry: ash::Entry,
 }
 
 fn caps(entry: &ash::Entry, inst: &ash::Instance, pd: vk::PhysicalDevice) -> Result<Caps> {
@@ -79,12 +77,19 @@ fn caps(entry: &ash::Entry, inst: &ash::Instance, pd: vk::PhysicalDevice) -> Res
 }
 
 impl Gpu {
-    fn instance() -> Result<(ash::Entry, ash::Instance)> {
+    fn instance() -> Result<&'static (ash::Entry, ash::Instance)> {
+        // One for the whole process, never destroyed. Destroying the last instance makes the Vulkan
+        // loader unload the drivers, and after a few dozen reloads NVIDIA's stops listing its GPUs.
+        static INSTANCE: Mutex<Option<&'static (ash::Entry, ash::Instance)>> = Mutex::new(None);
+        let mut shared = INSTANCE.lock().unwrap();
+        if let Some(i) = *shared {
+            return Ok(i);
+        }
         unsafe {
             let entry = ash::Entry::load().context("no Vulkan driver found")?;
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
             let inst = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?;
-            Ok((entry, inst))
+            Ok(shared.insert(Box::leak(Box::new((entry, inst)))))
         }
     }
 
@@ -92,8 +97,7 @@ impl Gpu {
     pub fn list() -> Result<Vec<Caps>> {
         unsafe {
             let (entry, inst) = Self::instance()?;
-            let out = Self::usable(&inst)?.into_iter().map(|pd| caps(&entry, &inst, pd)).collect();
-            inst.destroy_instance(None);
+            let out = Self::usable(inst)?.into_iter().map(|pd| caps(entry, inst, pd)).collect();
             out
         }
     }
@@ -113,9 +117,9 @@ impl Gpu {
     pub fn open(index: Option<usize>) -> Result<Arc<Gpu>> {
         unsafe {
             let (entry, inst) = Self::instance()?;
-            let all = Self::usable(&inst)?;
+            let all = Self::usable(inst)?;
             ensure!(!all.is_empty(), "no GPU with Vulkan 1.3 found");
-            let infos = all.iter().map(|&pd| caps(&entry, &inst, pd)).collect::<Result<Vec<_>>>()?;
+            let infos = all.iter().map(|&pd| caps(entry, inst, pd)).collect::<Result<Vec<_>>>()?;
             let i = index.unwrap_or_else(|| infos.iter().position(|c| !c.integrated).unwrap_or(0));
             let pd = *all.get(i).with_context(|| format!("there is no GPU {i}"))?;
             let caps = infos[i].clone();
@@ -175,8 +179,6 @@ impl Gpu {
                 tick: inst.get_physical_device_properties(pd).limits.timestamp_period as f64,
                 max_binding: inst.get_physical_device_properties(pd).limits.max_storage_buffer_range as u64,
                 dev,
-                inst,
-                _entry: entry,
             }))
         }
     }
@@ -214,7 +216,6 @@ impl Drop for Gpu {
             self.dev.destroy_pipeline_layout(self.layout, None);
             self.dev.destroy_descriptor_set_layout(self.set_layout, None);
             self.dev.destroy_device(None);
-            self.inst.destroy_instance(None);
         }
     }
 }
@@ -238,7 +239,7 @@ impl Buffer {
         let size = size.max(64).next_multiple_of(64);
         ensure!(size <= gpu.max_binding, "a {} MiB buffer is larger than this GPU allows", size >> 20);
         unsafe {
-            let usage = U::STORAGE_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST;
+            let usage = U::STORAGE_BUFFER | U::INDIRECT_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST;
             let raw = gpu.dev.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)?;
             // From here on, dropping `buf` cleans up whatever has been created.
             let mut buf =

@@ -1,6 +1,6 @@
 //! Reference backend: plain loops, 32-bit floats, one buffer per value. Used to check the GPU.
 use anyhow::{Result, ensure};
-use iris_model::{Attention, Binary, Op, Plan, TensorKind, Token, Unary};
+use iris_model::{Attention, Binary, Moe, Op, Plan, Score, TensorKind, Token, Unary};
 use iris_store::{Store, dequantize};
 
 pub struct CpuModel {
@@ -57,14 +57,28 @@ impl CpuModel {
                                 })
                                 .collect()
                         }
-                        Op::RmsNorm { x, scale, eps, .. } => vals[x.0]
-                            .chunks_exact(plan.widths[x.0])
-                            .flat_map(|x| {
-                                let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
-                                let k = 1.0 / (ms + eps).sqrt();
-                                x.iter().zip(&tensors[scale.0]).map(|(v, s)| v * k * s).collect::<Vec<_>>()
-                            })
-                            .collect(),
+                        Op::RmsNorm { x, scale, group, eps, .. } => {
+                            let mut y = vals[x.0].clone();
+                            for row in y.chunks_exact_mut(plan.widths[x.0]) {
+                                for g in row.chunks_exact_mut(*group) {
+                                    let ms = g.iter().map(|v| v * v).sum::<f32>() / *group as f32;
+                                    let k = 1.0 / (ms + eps).sqrt();
+                                    g.iter_mut().for_each(|v| *v *= k);
+                                }
+                                row.iter_mut().zip(tensors[scale.0].iter().cycle()).for_each(|(v, s)| *v *= s);
+                            }
+                            y
+                        }
+                        Op::Moe { x, scores, gate, up, down, spec, .. } => {
+                            let step = |t: iris_model::Tensor| {
+                                (tensors[t.0].as_slice(), plan.tensors[t.0].stack_step() * plan.tensors[t.0].cols)
+                            };
+                            let parts = [step(*gate), step(*up), step(*down)];
+                            let rows = vals[x.0].chunks_exact(plan.widths[x.0]);
+                            rows.zip(vals[scores.0].chunks_exact(spec.experts))
+                                .flat_map(|(x, s)| moe(x, s, parts, spec))
+                                .collect()
+                        }
                         Op::Rope { x, head_dim, theta, .. } => {
                             let (mut y, w, half) = (vals[x.0].clone(), plan.widths[x.0], head_dim / 2);
                             for (row, t) in y.chunks_exact_mut(w).zip(batch) {
@@ -103,6 +117,32 @@ impl CpuModel {
         }
         Ok(vals[plan.logits.0].chunks_exact(plan.vocab).map(<[f32]>::to_vec).collect())
     }
+}
+
+/// `parts` are the stacked gate, up and down matrices, each with the distance between experts.
+fn moe(x: &[f32], scores: &[f32], parts: [(&[f32], usize); 3], spec: &Moe) -> Vec<f32> {
+    let mut order: Vec<usize> = (0..spec.experts).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a])); // stable, so ties go to the lower number
+    let top = scores[order[0]];
+    let sum: f32 = scores.iter().map(|s| (s - top).exp()).sum();
+    let weight = |e: usize| match spec.score {
+        Score::Softmax => (scores[e] - top).exp() / sum,
+        Score::Sigmoid => 1.0 / (1.0 + (-scores[e]).exp()),
+    };
+    let chosen = &order[..spec.top_k];
+    let total: f32 = if spec.normalize { chosen.iter().map(|&e| weight(e)).sum() } else { 1.0 };
+    let times = |(m, step): (&[f32], usize), e: usize, rows: usize, x: &[f32]| -> Vec<f32> {
+        let m = &m[e * step..][..rows * x.len()];
+        m.chunks_exact(x.len()).map(|r| r.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    };
+    let mut out = vec![0.0; x.len()];
+    for &e in chosen {
+        let (g, u) = (times(parts[0], e, spec.hidden, x), times(parts[1], e, spec.hidden, x));
+        let h: Vec<f32> = g.iter().zip(&u).map(|(g, u)| unary(spec.f, *g) * u).collect();
+        let y = times(parts[2], e, x.len(), &h);
+        out.iter_mut().zip(&y).for_each(|(o, y)| *o += y * weight(e) / total);
+    }
+    out
 }
 
 fn attention(

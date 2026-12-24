@@ -2,7 +2,7 @@
 use crate::device::{BINDINGS, Buffer, Gpu};
 use anyhow::{Result, ensure};
 use ash::vk;
-use iris_model::{Binary, Op, Plan, Tensor, TensorKind, Token, Unary, Value};
+use iris_model::{Binary, Moe, Op, Plan, Score, Section, Tensor, TensorKind, Token, Unary, Value};
 use iris_store::{Format, Store};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -62,6 +62,14 @@ enum Shader {
     AttentionCoop,
     Gather,
     Quantize,
+    MoeInt8,
+    MoeDot,
+    MoePlain,
+    MoeRoute,
+    MoeGroup,
+    MoeAssign,
+    MoeGather,
+    MoeScatter,
 }
 
 impl Shader {
@@ -76,7 +84,11 @@ impl Shader {
             | Shader::Rope => &[3],
             Shader::Map | Shader::RmsNorm | Shader::CacheWrite | Shader::Gather => &[2],
             Shader::Attention | Shader::AttentionCoop => &[4],
-            Shader::Quantize => &[1, 2],
+            Shader::Quantize | Shader::MoeRoute => &[1, 2],
+            Shader::MoeInt8 | Shader::MoeDot | Shader::MoePlain => &[3],
+            Shader::MoeGroup => &[0, 1],
+            Shader::MoeAssign => &[0, 1, 2],
+            Shader::MoeGather | Shader::MoeScatter => &[2],
         }
     }
 
@@ -100,6 +112,17 @@ impl Shader {
             (Shader::AttentionCoop, _) => spv!("attention_coop"),
             (Shader::Gather, _) => spv!("gather"),
             (Shader::Quantize, _) => spv!("quantize"),
+            (Shader::MoeInt8, false) => spv!("matmul_int88x"),
+            (Shader::MoeInt8, true) => spv!("matmul_int84x"),
+            (Shader::MoeDot, false) => spv!("matmul_dot8x"),
+            (Shader::MoeDot, true) => spv!("matmul_dot4x"),
+            (Shader::MoePlain, false) => spv!("matmul_plain8x"),
+            (Shader::MoePlain, true) => spv!("matmul_plain4x"),
+            (Shader::MoeRoute, _) => spv!("moe_route"),
+            (Shader::MoeGroup, _) => spv!("moe_group"),
+            (Shader::MoeAssign, _) => spv!("moe_assign"),
+            (Shader::MoeGather, _) => spv!("moe_gather"),
+            (Shader::MoeScatter, _) => spv!("moe_scatter"),
         }
     }
 }
@@ -124,6 +147,7 @@ pub struct GpuModel {
     kv: Vec<(Buffer, Buffer)>,
     ropes: HashMap<(usize, u32), Buffer>,
     quant: (Buffer, Buffer),
+    moe: Option<MoeBuffers>,
     tokens: Buffer,
     readback: Buffer,
     pipelines: HashMap<PipelineKey, vk::Pipeline>,
@@ -182,11 +206,42 @@ fn f(v: f32) -> u32 {
 /// Makes everything written so far visible to everything that follows.
 fn full_barrier(dev: &ash::Device, cmd: vk::CommandBuffer) {
     use vk::{AccessFlags as A, PipelineStageFlags as S};
-    let b = [vk::MemoryBarrier::default()
-        .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
-        .dst_access_mask(A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::HOST_READ)];
-    let (from, to) = (S::COMPUTE_SHADER | S::TRANSFER, S::COMPUTE_SHADER | S::TRANSFER | S::HOST);
+    let b = [vk::MemoryBarrier::default().src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE).dst_access_mask(
+        A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::HOST_READ | A::INDIRECT_COMMAND_READ,
+    )];
+    let (from, to) = (S::COMPUTE_SHADER | S::TRANSFER, S::COMPUTE_SHADER | S::TRANSFER | S::HOST | S::DRAW_INDIRECT);
     unsafe { dev.cmd_pipeline_barrier(cmd, from, to, vk::DependencyFlags::empty(), &b, &[], &[]) }
+}
+
+/// Working space for mixture-of-experts layers, shared by all of them. See shaders/moe.glsl.
+struct MoeBuffers {
+    pairs: Buffer,
+    meta: Buffer,
+    tiles: Buffer,
+    source: Buffer,
+    /// Values by slot: inputs, results of the gate, and results of the up and down projections.
+    a: Buffer,
+    b: Buffer,
+    c: Buffer,
+}
+
+/// Most slots a layer can need: every active expert may leave up to 15 empty.
+fn moe_slots(batch: usize, m: &Moe) -> usize {
+    let pairs = batch * m.top_k;
+    (pairs + 15 * m.experts.min(pairs)).next_multiple_of(16)
+}
+
+/// Upper limit on how many dispatches an op records.
+fn dispatches(op: &Op) -> usize {
+    if matches!(op, Op::Moe { .. }) { 16 } else { 4 }
+}
+
+/// How many workgroups to run.
+#[derive(Clone, Copy)]
+enum Groups {
+    Fixed(usize, usize),
+    /// Decided by the GPU: read from this buffer at this offset.
+    Indirect(vk::Buffer, u64),
 }
 
 /// Records one step's commands.
@@ -214,12 +269,28 @@ impl Recorder<'_> {
         x: usize,
         y: usize,
     ) -> Result<()> {
+        self.run_groups(s, q4, spec, binds, push, Groups::Fixed(x, y))
+    }
+
+    fn run_groups(
+        &mut self,
+        s: Shader,
+        q4: bool,
+        spec: &[u32],
+        binds: &[Bind],
+        push: &[u32],
+        groups: Groups,
+    ) -> Result<()> {
         assert!(binds.len() <= BINDINGS && push.len() <= 16);
         let key = (s, q4, spec.to_vec());
         let pipe = match self.pipelines.get(&key) {
             Some(&p) => p,
             None => {
-                let p = self.gpu.pipeline(s.code(q4), spec, matches!(s, Shader::MatmulInt8 | Shader::AttentionCoop))?;
+                let p = self.gpu.pipeline(
+                    s.code(q4),
+                    spec,
+                    matches!(s, Shader::MatmulInt8 | Shader::MoeInt8 | Shader::AttentionCoop),
+                )?;
                 self.pipelines.insert(key, p);
                 p
             }
@@ -229,7 +300,8 @@ impl Recorder<'_> {
         let clash = binds
             .iter()
             .enumerate()
-            .any(|(i, (b, _))| self.writes.contains(b) || (writes.contains(&i) && self.reads.contains(b)));
+            .any(|(i, (b, _))| self.writes.contains(b) || (writes.contains(&i) && self.reads.contains(b)))
+            || matches!(groups, Groups::Indirect(b, _) if self.writes.contains(&b));
         // While profiling, kernels run one at a time so each can be timed.
         if clash || self.timer.is_some() {
             self.barrier();
@@ -262,7 +334,13 @@ impl Recorder<'_> {
             dev.cmd_bind_pipeline(self.cmd, bind, pipe);
             dev.cmd_bind_descriptor_sets(self.cmd, bind, self.gpu.layout, 0, &set, &[]);
             dev.cmd_push_constants(self.cmd, self.gpu.layout, stage, 0, bytemuck::cast_slice(push));
-            dev.cmd_dispatch(self.cmd, x as u32, y as u32, 1);
+            match groups {
+                Groups::Fixed(x, y) => dev.cmd_dispatch(self.cmd, x as u32, y as u32, 1),
+                Groups::Indirect(b, at) => {
+                    self.reads.push(b);
+                    dev.cmd_dispatch_indirect(self.cmd, b, at)
+                }
+            }
         }
         if let Some((pool, size)) = self.timer {
             self.barrier();
@@ -272,6 +350,14 @@ impl Recorder<'_> {
             unsafe { dev.cmd_write_timestamp(self.cmd, at, pool, self.log.len() as u32) };
         }
         Ok(())
+    }
+
+    fn fill(&mut self, b: &Buffer, value: u32) {
+        if self.reads.contains(&b.raw) || self.writes.contains(&b.raw) {
+            self.barrier();
+        }
+        self.writes.push(b.raw);
+        unsafe { self.gpu.dev.cmd_fill_buffer(self.cmd, b.raw, 0, vk::WHOLE_SIZE, value) };
     }
 
     fn barrier(&mut self) {
@@ -310,8 +396,19 @@ impl GpuModel {
                 Ok((buf(n)?, buf(n)?))
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut moe: Option<[usize; 4]> = None; // most pairs, experts, slots, and the widest value
         let mut widest = 32;
         for op in &plan.ops {
+            if let Op::Moe { out, spec, .. } = op {
+                let need = [
+                    batch * spec.top_k,
+                    spec.experts,
+                    moe_slots(batch, spec),
+                    stride(plan.widths[out.0].max(spec.hidden)),
+                ];
+                let m = moe.get_or_insert([0; 4]);
+                (0..4).for_each(|i| m[i] = m[i].max(need[i]));
+            }
             if let Op::Linear { x, .. } = op {
                 widest = widest.max(plan.widths[x.0]);
             }
@@ -329,13 +426,30 @@ impl GpuModel {
             let fence = dev.create_fence(&vk::FenceCreateInfo::default(), None)?;
             (pool, cmd, fence)
         };
+        let quantized = (batch * widest).max(moe.map_or(0, |[_, _, slots, width]| slots * width));
         let mut m = GpuModel {
             gpu: gpu.clone(),
             weights: vec![],
             slots,
             kv,
             ropes: HashMap::new(),
-            quant: (buf(batch * widest)?, buf(batch * widest / 32 * 2)?),
+            quant: (buf(quantized)?, buf(quantized / 32 * 2)?),
+            moe: moe
+                .map(|[pairs, experts, slots, width]| {
+                    let values = || buf(slots * width * 4);
+                    let (a, b, c) = (values()?, values()?, values()?);
+                    let (pairs, meta) = (buf(pairs * 16)?, buf((32 + experts) * 4)?);
+                    anyhow::Ok(MoeBuffers {
+                        pairs,
+                        meta,
+                        tiles: buf(slots / 16 * 4)?,
+                        source: buf(slots * 4)?,
+                        a,
+                        b,
+                        c,
+                    })
+                })
+                .transpose()?,
             tokens: Buffer::new(gpu, (batch * 48) as u64, true)?,
             readback: Buffer::new(gpu, logit_bytes as u64, true)?,
             pipelines: HashMap::new(),
@@ -451,8 +565,9 @@ impl GpuModel {
     pub fn start_profile(&mut self) -> Result<()> {
         self.profile.clear();
         if self.timer.is_none() {
-            let runs: usize = self.plan.sections.iter().map(|s| s.ops.len() * s.loops.max).sum();
-            let n = runs as u32 * 4 + 2;
+            let cost = |s: &Section| self.plan.ops[s.ops.clone()].iter().map(dispatches).sum::<usize>();
+            let runs: usize = self.plan.sections.iter().map(|s| cost(s) * s.loops.max).sum();
+            let n = runs as u32 + 2;
             let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(n);
             self.clear_recorded();
             self.timer = Some((unsafe { self.gpu.dev.create_query_pool(&info, None)? }, n));
@@ -654,9 +769,9 @@ impl GpuModel {
         let passes = self.plan.sections.iter().map(|s| s.loops.resolve(shape.loops)).collect::<Result<Vec<_>>>()?;
         let dev = self.gpu.dev.clone();
         let rec = unsafe {
-            // An op records at most 4 dispatches.
-            let runs: usize = self.plan.sections.iter().zip(&passes).map(|(s, n)| s.ops.len() * n).sum();
-            let sets = (runs * 4) as u32;
+            let cost = |s: &Section| self.plan.ops[s.ops.clone()].iter().map(dispatches).sum::<usize>();
+            let runs: usize = self.plan.sections.iter().zip(&passes).map(|(s, n)| cost(s) * n).sum();
+            let sets = runs as u32;
             let ty = vk::DescriptorType::STORAGE_BUFFER;
             let size = [vk::DescriptorPoolSize { ty, descriptor_count: sets * BINDINGS as u32 }];
             let info = vk::DescriptorPoolCreateInfo::default().max_sets(sets).pool_sizes(&size);
@@ -686,7 +801,7 @@ impl GpuModel {
         cmd: vk::CommandBuffer,
         descriptors: vk::DescriptorPool,
     ) -> Result<Vec<Shader>> {
-        let GpuModel { gpu, plan, opt, weights, slots, kv, ropes, quant, pipelines, .. } = self;
+        let GpuModel { gpu, plan, opt, weights, slots, kv, ropes, quant, moe, pipelines, .. } = self;
         let dev = &gpu.dev;
         unsafe { dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())? };
         full_barrier(dev, cmd);
@@ -716,6 +831,8 @@ impl GpuModel {
         let width = |v: Value| plan.widths[v.0];
         let whole = |t: Tensor| -> Bind { (weights[t.0].buffer.raw, 0) };
         let scales = |t: Tensor| -> Bind { (weights[t.0].buffer.raw, weights[t.0].scales) };
+        let routers: Vec<Value> =
+            plan.ops.iter().filter_map(|o| if let Op::Moe { scores, .. } = o { Some(*scores) } else { None }).collect();
         let mut n = shape.tokens;
         // Which slot the 8-bit input buffer currently mirrors, so q, k and v share one conversion.
         let mut mirrored = None;
@@ -743,7 +860,10 @@ impl GpuModel {
                             let (k, panels) = (width(*x), w.next_multiple_of(64) / 16);
                             let xst = stride(k) as u32;
                             let tiles = n.div_ceil(16);
-                            let fast = opt.precision == Precision::Fast && (int8_depth.is_some() || gpu.caps.int8_dot);
+                            // Router scores are cheap, and rounding their input could pick other experts.
+                            let fast = opt.precision == Precision::Fast
+                                && (int8_depth.is_some() || gpu.caps.int8_dot)
+                                && !routers.contains(&op.out());
                             if n == 1 {
                                 let binds = [whole(*t), scales(*t), slot(*x), y];
                                 r.run(Shader::Matvec, q4, &[8, 16], &binds, &[k as u32], panels, 1)?;
@@ -763,7 +883,7 @@ impl GpuModel {
                                     mirrored = Some(plan.slots[x.0]);
                                 }
                                 let binds = [whole(*t), scales(*t), q[0], y, q[1]];
-                                let push = [k as u32, st];
+                                let push = [k as u32, st, 0];
                                 if let Some(depth) = int8_depth {
                                     let tt = tiles.min(4);
                                     let spec = [tt as u32, 4, depth];
@@ -781,19 +901,102 @@ impl GpuModel {
                                 }
                             } else {
                                 let binds = [whole(*t), scales(*t), slot(*x), y];
-                                r.run(Shader::MatmulPlain, q4, &[], &binds, &[k as u32, st, xst], panels, tiles)?;
+                                r.run(Shader::MatmulPlain, q4, &[], &binds, &[k as u32, st, xst, 0], panels, tiles)?;
                             }
                         }
-                        Op::RmsNorm { x, scale, eps, .. } => {
+                        Op::RmsNorm { x, scale, group, eps, .. } => {
+                            let push = [*group as u32, st, plan.tensors[scale.0].cols as u32, f(*eps)];
+                            let binds = [slot(*x), whole(*scale), y];
+                            r.run(Shader::RmsNorm, false, &[], &binds, &push, w / group, n)?;
+                        }
+                        Op::Moe { x, scores, gate, up, down, spec, .. } => {
+                            let m = moe.as_ref().unwrap();
+                            let all = |b: &Buffer| -> Bind { (b.raw, 0) };
+                            let (k, h, hst) = (spec.top_k as u32, spec.hidden, stride(spec.hidden) as u32);
+                            let fast = opt.precision == Precision::Fast && (int8_depth.is_some() || gpu.caps.int8_dot);
+                            r.fill(&m.meta, 0);
+                            r.fill(&m.source, NONE);
+                            let flag = |b: bool| b as u32;
+                            let push = [
+                                spec.experts as u32,
+                                stride(spec.experts) as u32,
+                                k,
+                                flag(spec.score == Score::Sigmoid),
+                                flag(spec.normalize),
+                            ];
                             r.run(
-                                Shader::RmsNorm,
+                                Shader::MoeRoute,
                                 false,
                                 &[],
-                                &[slot(*x), whole(*scale), y],
-                                &[w as u32, st, f(*eps)],
+                                &[slot(*scores), all(&m.pairs), all(&m.meta)],
+                                &push,
                                 n,
                                 1,
                             )?;
+
+                            // Sizes of the dispatches below, in the order they are numbered there.
+                            let rows = |w: usize| {
+                                (w.next_multiple_of(64) / if fast && int8_depth.is_some() { 64 } else { 16 }) as u32
+                            };
+                            let (vec4s, quants) =
+                                (|w: usize| w.div_ceil(256) as u32, |w: usize| w.div_ceil(2048) as u32);
+                            let by_slot = 0b011011;
+                            let push = [
+                                spec.experts as u32,
+                                by_slot,
+                                vec4s(w),
+                                quants(w),
+                                rows(h),
+                                vec4s(h),
+                                quants(h),
+                                rows(w),
+                            ];
+                            r.run(Shader::MoeGroup, false, &[], &[all(&m.meta), all(&m.tiles)], &push, 1, 1)?;
+                            let size = |i: u64| Groups::Indirect(m.meta.raw, i * 16);
+
+                            let pairs = n * spec.top_k;
+                            let binds = [all(&m.pairs), all(&m.meta), all(&m.source)];
+                            r.run(Shader::MoeAssign, false, &[], &binds, &[pairs as u32, k], pairs.div_ceil(64), 1)?;
+                            let binds = [slot(*x), all(&m.source), all(&m.a)];
+                            r.run_groups(Shader::MoeGather, false, &[], &binds, &[w as u32, st], size(0))?;
+
+                            let q = [all(&quant.0), all(&quant.1)];
+                            // One projection of every slot by its own expert.
+                            let project =
+                                |r: &mut Recorder, t: Tensor, x: &Buffer, y: &Buffer, ks: usize, out: u32, i: u64| {
+                                    let q4 = weights[t.0].format == Format::Q4;
+                                    let step = plan.tensors[t.0].stack_step() as u32;
+                                    let (kind, spec, input) = match (fast, int8_depth) {
+                                        (true, Some(depth)) => (Shader::MoeInt8, vec![1, 4, depth], q[0]),
+                                        (true, None) => (Shader::MoeDot, vec![], q[0]),
+                                        _ => (Shader::MoePlain, vec![], all(x)),
+                                    };
+                                    let binds = [whole(t), scales(t), input, all(y), q[1], all(&m.tiles)];
+                                    let push = if fast {
+                                        vec![ks as u32, out, step]
+                                    } else {
+                                        vec![ks as u32, out, stride(ks) as u32, step]
+                                    };
+                                    r.run_groups(kind, q4, &spec, &binds, &push, size(i))
+                                };
+                            let quantize = |r: &mut Recorder, x: &Buffer, k: usize, i: u64| {
+                                if !fast {
+                                    return Ok(());
+                                }
+                                let push = [k as u32, stride(k) as u32];
+                                r.run_groups(Shader::Quantize, false, &[], &[all(x), q[0], q[1]], &push, size(i))
+                            };
+                            quantize(&mut r, &m.a, w, 1)?;
+                            project(&mut r, *gate, &m.a, &m.b, w, hst, 2)?;
+                            project(&mut r, *up, &m.a, &m.c, w, hst, 2)?;
+                            let push = [h as u32, hst, hst, 0];
+                            let (b, c) = (all(&m.b), all(&m.c));
+                            r.run_groups(Shader::Map, false, &[unary(spec.f)], &[b, b, b], &push, size(3))?;
+                            r.run_groups(Shader::Map, false, &[binary(Binary::Mul)], &[b, c, b], &push, size(3))?;
+                            quantize(&mut r, &m.b, h, 4)?;
+                            project(&mut r, *down, &m.b, &m.c, h, st, 5)?;
+                            mirrored = None;
+                            r.run(Shader::MoeScatter, false, &[], &[c, all(&m.pairs), y], &[w as u32, st, k], per4, n)?;
                         }
                         Op::Rope { x, head_dim, theta, .. } => {
                             let table = (ropes[&(*head_dim, theta.to_bits())].raw, 0);
@@ -834,14 +1037,7 @@ impl GpuModel {
                             }
                         }
                         Op::Unary { f, x, .. } => {
-                            let func = match f {
-                                Unary::Copy => 0,
-                                Unary::Silu => 1,
-                                Unary::Gelu => 2,
-                                Unary::GeluTanh => 3,
-                                Unary::Relu => 4,
-                            };
-                            map(&mut r, func, *x, slot(*x), st, 0.0)?;
+                            map(&mut r, unary(*f), *x, slot(*x), st, 0.0)?;
                         }
                         Op::Scale { x, by, .. } => map(&mut r, 5, *x, slot(*x), st, *by)?,
                         Op::Binary { f, a, b, .. } => map(&mut r, binary(*f), *a, slot(*b), st, 0.0)?,
@@ -889,6 +1085,16 @@ fn chunks(regions: &[(vk::Buffer, u64, u64)]) -> Vec<(Vec<(vk::Buffer, u64, u64,
         out.push((group, used));
     }
     out
+}
+
+fn unary(f: Unary) -> u32 {
+    match f {
+        Unary::Copy => 0,
+        Unary::Silu => 1,
+        Unary::Gelu => 2,
+        Unary::GeluTanh => 3,
+        Unary::Relu => 4,
+    }
 }
 
 fn binary(f: Binary) -> u32 {

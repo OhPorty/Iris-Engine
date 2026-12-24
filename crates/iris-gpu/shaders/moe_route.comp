@@ -1,0 +1,54 @@
+#version 460
+// Picks each token's best experts and counts how many tokens each expert gets.
+#extension GL_GOOGLE_include_directive : require
+#include "moe.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint experts, stride, k, sigmoid, normalize_; };
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) writeonly buffer Pa { Pair pairs[]; };
+layout(binding = 2) buffer Me { uint meta[]; };
+shared vec2 best[64]; // (score, index)
+shared float part[64];
+
+void main() {
+    uint id = gl_LocalInvocationIndex, n = gl_WorkGroupID.x;
+    float top = -1e38, sum = 0;
+    uint chosen[64];
+    float score[64];
+    for (uint i = 0; i < k; i++) {
+        vec2 b = vec2(-1e38, 1e9);
+        for (uint e = id; e < experts; e += 64) {
+            bool taken = false;
+            for (uint j = 0; j < i; j++) taken = taken || chosen[j] == e;
+            float s = x[n * stride + e];
+            if (!taken && s > b.x) b = vec2(s, float(e));
+        }
+        best[id] = b;
+        barrier();
+        b = best[0];
+        for (uint j = 1; j < 64; j++)
+            if (best[j].x > b.x || (best[j].x == b.x && best[j].y < b.y)) b = best[j];
+        chosen[i] = uint(b.y);
+        score[i] = b.x;
+        barrier();
+    }
+    top = score[0];
+    if (sigmoid == 0) {
+        // Softmax over all experts, not only the chosen ones.
+        float s = 0;
+        for (uint e = id; e < experts; e += 64) s += exp(x[n * stride + e] - top);
+        part[id] = s;
+        barrier();
+        for (uint j = 0; j < 64; j++) sum += part[j];
+    }
+    if (id != 0) return;
+    float total = 0;
+    for (uint i = 0; i < k; i++) {
+        score[i] = sigmoid == 0 ? exp(score[i] - top) / sum : 1.0 / (1.0 + exp(-score[i]));
+        total += score[i];
+    }
+    for (uint i = 0; i < k; i++) {
+        pairs[n * k + i] = Pair(chosen[i], normalize_ == 1 ? score[i] / total : score[i], 0, 0);
+        atomicAdd(meta[ARGS + chosen[i]], 1);
+    }
+}

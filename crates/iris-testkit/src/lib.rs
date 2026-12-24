@@ -1,9 +1,9 @@
 //! Checks that a model plan runs correctly on every backend. Uses small random weights, so no
 //! model has to be downloaded.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use iris_cpu::CpuModel;
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
-use iris_model::{Adapter, Plan, PlanBuilder, TensorKind, Token, Unary, blocks};
+use iris_model::{Adapter, Moe, Plan, PlanBuilder, Score, TensorKind, Token, Unary, Value, blocks};
 use iris_store::{Format, Store, Writer, quantize};
 use serde_json::{Value as Json, json};
 use std::{path::Path, sync::Arc};
@@ -160,32 +160,68 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
 /// The example architecture: a plain pre-norm decoder. Also a template for real adapters.
 pub struct ExampleDecoder;
 impl Adapter for ExampleDecoder {
-    fn plan(&self, c: &Json) -> Result<Plan> {
-        let n = |k: &str| c[k].as_u64().unwrap_or_else(|| panic!("config has no {k}")) as usize;
-        let (width, eps) = (n("hidden_size"), c["rms_norm_eps"].as_f64().unwrap() as f32);
-        let attention = blocks::RotaryAttention {
-            heads: n("num_attention_heads"),
-            kv_heads: n("num_key_value_heads"),
-            head_dim: width / n("num_attention_heads"),
-            theta: c["rope_theta"].as_f64().unwrap() as f32,
-            qkv_bias: false,
-        };
-        let mut b = PlanBuilder::new(n("vocab_size"));
-        let mut x = b.embed("model.embed_tokens.weight", width);
-        for i in 0..n("num_hidden_layers") {
-            let p = format!("model.layers.{i}");
-            let h = b.rms_norm(x, &format!("{p}.input_layernorm.weight"), eps);
-            let h = blocks::rotary_attention(&mut b, h, &format!("{p}.self_attn"), &attention);
-            x = b.add(x, h);
-            let h = b.rms_norm(x, &format!("{p}.post_attention_layernorm.weight"), eps);
-            let h = blocks::gated_ffn(&mut b, h, &format!("{p}.mlp"), n("intermediate_size"), Unary::Silu);
-            x = b.add(x, h);
-        }
-        let x = b.outputs(x);
-        let x = b.rms_norm(x, "model.norm.weight", eps);
-        let logits = b.linear(x, "lm_head.weight", n("vocab_size"));
-        b.finish(logits)
+    fn plan(&self, config: &Json) -> Result<Plan> {
+        decoder(config, None, |b, x, prefix| {
+            Ok(blocks::gated_ffn(b, x, prefix, size(config, "intermediate_size")?, Unary::Silu))
+        })
     }
+}
+
+/// The same with experts in place of the feed-forward layers, and normalized queries and keys.
+pub struct ExampleMoe;
+impl Adapter for ExampleMoe {
+    fn plan(&self, config: &Json) -> Result<Plan> {
+        let spec = Moe {
+            experts: size(config, "num_experts")?,
+            top_k: size(config, "num_experts_per_tok")?,
+            hidden: size(config, "moe_intermediate_size")?,
+            f: Unary::Silu,
+            score: Score::Softmax,
+            normalize: config["norm_topk_prob"].as_bool().context("config has no norm_topk_prob")?,
+        };
+        decoder(config, Some(number(config, "rms_norm_eps")? as f32), |b, x, prefix| {
+            Ok(blocks::moe(b, x, prefix, spec))
+        })
+    }
+}
+
+fn size(config: &Json, key: &str) -> Result<usize> {
+    Ok(config[key].as_u64().with_context(|| format!("config has no {key}"))? as usize)
+}
+
+fn number(config: &Json, key: &str) -> Result<f64> {
+    config[key].as_f64().with_context(|| format!("config has no {key}"))
+}
+
+fn decoder(
+    config: &Json,
+    qk_norm: Option<f32>,
+    mut ffn: impl FnMut(&mut PlanBuilder, Value, &str) -> Result<Value>,
+) -> Result<Plan> {
+    let (width, eps) = (size(config, "hidden_size")?, number(config, "rms_norm_eps")? as f32);
+    let attention = blocks::RotaryAttention {
+        heads: size(config, "num_attention_heads")?,
+        kv_heads: size(config, "num_key_value_heads")?,
+        head_dim: width / size(config, "num_attention_heads")?,
+        theta: number(config, "rope_theta")? as f32,
+        qkv_bias: false,
+        qk_norm,
+    };
+    let mut b = PlanBuilder::new(size(config, "vocab_size")?);
+    let mut x = b.embed("model.embed_tokens.weight", width);
+    for i in 0..size(config, "num_hidden_layers")? {
+        let p = format!("model.layers.{i}");
+        let h = b.rms_norm(x, &format!("{p}.input_layernorm.weight"), eps);
+        let h = blocks::rotary_attention(&mut b, h, &format!("{p}.self_attn"), &attention);
+        x = b.add(x, h);
+        let h = b.rms_norm(x, &format!("{p}.post_attention_layernorm.weight"), eps);
+        let h = ffn(&mut b, h, &format!("{p}.mlp"))?;
+        x = b.add(x, h);
+    }
+    let x = b.outputs(x);
+    let x = b.rms_norm(x, "model.norm.weight", eps);
+    let logits = b.linear(x, "lm_head.weight", size(config, "vocab_size")?);
+    b.finish(logits)
 }
 
 pub const EXAMPLE_ARCHITECTURE: &str = "ExampleDecoder";
@@ -263,4 +299,21 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Runs `f` on a thread that never exits. NVIDIA's driver can deadlock when a thread that used the GPU
+/// exits while another one opens or closes it, which is exactly what a test runner does.
+pub fn on_gpu<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    use std::{panic, sync::*, thread};
+    type Job = Box<dyn FnOnce() + Send>;
+    static QUEUE: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        thread::spawn(move || rx.into_iter().for_each(|job| job()));
+        Mutex::new(tx)
+    });
+    let (tx, rx) = mpsc::channel();
+    let job = move || _ = tx.send(panic::catch_unwind(panic::AssertUnwindSafe(f)));
+    queue.lock().unwrap().send(Box::new(job)).unwrap();
+    rx.recv().unwrap().unwrap_or_else(|e| panic::resume_unwind(e))
 }

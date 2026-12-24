@@ -6,15 +6,31 @@ use std::{env, fs, path::Path};
 
 /// Shaders that read quantized weights get a 4-bit and an 8-bit build.
 const WEIGHT_SHADERS: &[&str] = &["embed", "matvec", "matmul_int8", "matmul_dot", "matmul_plain"];
-const SHADERS: &[&str] =
-    &["map", "rms_norm", "rope", "cache_write", "attention", "attention_coop", "gather", "quantize"];
+const EXPERT_SHADERS: &[&str] = &["matmul_int8", "matmul_dot", "matmul_plain"];
+const SHADERS: &[&str] = &[
+    "moe_route",
+    "moe_group",
+    "moe_assign",
+    "moe_gather",
+    "moe_scatter",
+    "map",
+    "rms_norm",
+    "rope",
+    "cache_write",
+    "attention",
+    "attention_coop",
+    "gather",
+    "quantize",
+];
 
 fn main() {
     println!("cargo:rerun-if-changed=shaders");
     let out = env::var("OUT_DIR").unwrap();
     let compiler = Compiler::new().unwrap();
-    let builds = WEIGHT_SHADERS.iter().flat_map(|n| [(n, "4"), (n, "8")]).chain(SHADERS.iter().map(|n| (n, "")));
-    for (name, bits) in builds {
+    let builds = WEIGHT_SHADERS.iter().flat_map(|n| [(n, "4", ""), (n, "8", "")]);
+    // The "x" builds pick their rows by expert.
+    let experts = EXPERT_SHADERS.iter().flat_map(|n| [(n, "4", "x"), (n, "8", "x")]);
+    for (name, bits, moe) in builds.chain(experts).chain(SHADERS.iter().map(|n| (n, "", ""))) {
         let path = format!("shaders/{name}.comp");
         let mut o = CompileOptions::new().unwrap();
         o.set_target_env(TargetEnv::Vulkan, EnvVersion::Vulkan1_3 as u32);
@@ -22,6 +38,9 @@ fn main() {
         o.set_optimization_level(OptimizationLevel::Performance);
         if !bits.is_empty() {
             o.add_macro_definition("BITS", Some(bits));
+        }
+        if !moe.is_empty() {
+            o.add_macro_definition("MOE", None);
         }
         o.set_include_callback(|name, _, _, _| {
             let path = format!("shaders/{name}");
@@ -32,6 +51,6 @@ fn main() {
         let spv = compiler
             .compile_into_spirv(&src, ShaderKind::Compute, &path, "main", Some(&o))
             .unwrap_or_else(|e| panic!("{e}"));
-        fs::write(Path::new(&out).join(format!("{name}{bits}.spv")), spv.as_binary_u8()).unwrap();
+        fs::write(Path::new(&out).join(format!("{name}{bits}{moe}.spv")), spv.as_binary_u8()).unwrap();
     }
 }
