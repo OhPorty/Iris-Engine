@@ -1,7 +1,7 @@
 //! Vulkan device, buffers and compute pipelines.
 use anyhow::{Context, Result, ensure};
 use ash::{khr, vk};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Storage buffers a shader can bind.
 pub const BINDINGS: usize = 6;
@@ -27,7 +27,8 @@ pub struct Caps {
 pub struct Gpu {
     pub caps: Caps,
     pub(crate) dev: ash::Device,
-    pub(crate) queue: vk::Queue,
+    /// Locked only while submitting, so one model can load while another runs.
+    pub(crate) queue: Mutex<vk::Queue>,
     pub(crate) family: u32,
     pub(crate) set_layout: vk::DescriptorSetLayout,
     pub(crate) layout: vk::PipelineLayout,
@@ -166,7 +167,7 @@ impl Gpu {
             )?;
             Ok(Arc::new(Gpu {
                 caps,
-                queue: dev.get_device_queue(family, 0),
+                queue: Mutex::new(dev.get_device_queue(family, 0)),
                 family,
                 set_layout,
                 layout,

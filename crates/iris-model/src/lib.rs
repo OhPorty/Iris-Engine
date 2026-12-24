@@ -8,7 +8,7 @@ use anyhow::{Result, bail, ensure};
 use std::ops::Range;
 
 /// Teaches Iris one model architecture.
-pub trait Adapter {
+pub trait Adapter: Send + Sync {
     /// Builds the plan from the model's parsed `config.json`. Tensor names must be the names used
     /// in the model's safetensors files.
     fn plan(&self, config: &serde_json::Value) -> Result<Plan>;
@@ -272,7 +272,7 @@ impl PlanBuilder {
     }
 
     pub fn embed(&mut self, name: &str, width: usize) -> Value {
-        self.check(width % 32 == 0, || format!("{name}: width {width} is not a multiple of 32"));
+        self.check(width.is_multiple_of(32), || format!("{name}: width {width} is not a multiple of 32"));
         let table = self.tensor(name, TensorKind::Matrix, self.vocab, width);
         let out = self.value(width);
         self.ops.push(Op::Embed { table, out });
@@ -281,7 +281,7 @@ impl PlanBuilder {
 
     pub fn linear(&mut self, x: Value, name: &str, out_width: usize) -> Value {
         let cols = self.width(x);
-        self.check(cols % 32 == 0, || format!("{name}: input width {cols} is not a multiple of 32"));
+        self.check(cols.is_multiple_of(32), || format!("{name}: input width {cols} is not a multiple of 32"));
         let w = self.tensor(name, TensorKind::Matrix, out_width, cols);
         let out = self.value(out_width);
         self.ops.push(Op::Linear { x, w, out });
@@ -297,7 +297,9 @@ impl PlanBuilder {
 
     pub fn rope(&mut self, x: Value, head_dim: usize, theta: f32) -> Value {
         let w = self.width(x);
-        self.check(head_dim % 2 == 0 && w % head_dim == 0, || format!("rope: bad head size {head_dim} for width {w}"));
+        self.check(head_dim.is_multiple_of(2) && w.is_multiple_of(head_dim), || {
+            format!("rope: bad head size {head_dim} for width {w}")
+        });
         let out = self.value(w);
         self.ops.push(Op::Rope { x, head_dim, theta, out });
         out
@@ -309,8 +311,8 @@ impl PlanBuilder {
             && self.width(k) == kw
             && self.width(v) == kw
             && spec.kv_heads > 0
-            && spec.heads % spec.kv_heads == 0
-            && spec.head_dim % 8 == 0;
+            && spec.heads.is_multiple_of(spec.kv_heads)
+            && spec.head_dim.is_multiple_of(8);
         self.check(ok, || format!("attention: inputs don't fit {spec:?}"));
         let state = self.states.len();
         self.states.push(StateSpec { kv_heads: spec.kv_heads, head_dim: spec.head_dim, copies: self.copies });

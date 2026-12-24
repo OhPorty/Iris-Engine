@@ -179,6 +179,16 @@ fn f(v: f32) -> u32 {
     v.to_bits()
 }
 
+/// Makes everything written so far visible to everything that follows.
+fn full_barrier(dev: &ash::Device, cmd: vk::CommandBuffer) {
+    use vk::{AccessFlags as A, PipelineStageFlags as S};
+    let b = [vk::MemoryBarrier::default()
+        .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
+        .dst_access_mask(A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::HOST_READ)];
+    let (from, to) = (S::COMPUTE_SHADER | S::TRANSFER, S::COMPUTE_SHADER | S::TRANSFER | S::HOST);
+    unsafe { dev.cmd_pipeline_barrier(cmd, from, to, vk::DependencyFlags::empty(), &b, &[], &[]) }
+}
+
 /// Records one step's commands.
 struct Recorder<'a> {
     gpu: &'a Gpu,
@@ -267,12 +277,7 @@ impl Recorder<'_> {
     fn barrier(&mut self) {
         self.reads.clear();
         self.writes.clear();
-        use vk::{AccessFlags as A, PipelineStageFlags as S};
-        let b = [vk::MemoryBarrier::default()
-            .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
-            .dst_access_mask(A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::HOST_READ)];
-        let (from, to) = (S::COMPUTE_SHADER | S::TRANSFER, S::COMPUTE_SHADER | S::TRANSFER | S::HOST);
-        unsafe { self.gpu.dev.cmd_pipeline_barrier(self.cmd, from, to, vk::DependencyFlags::empty(), &b, &[], &[]) }
+        full_barrier(&self.gpu.dev, self.cmd);
     }
 }
 
@@ -345,7 +350,27 @@ impl GpuModel {
         };
         m.load_weights(store)?;
         m.make_rope_tables()?;
+        m.prepare_kernels()?;
         Ok(m)
+    }
+
+    /// Compiles every kernel now rather than during someone's first request. Recording commands is
+    /// enough to trigger that; nothing runs.
+    fn prepare_kernels(&mut self) -> Result<()> {
+        let matrix = self.opt.matrix_hardware && self.gpu.caps.fp16_matrix;
+        // One token, then each number of 16-token tiles the matrix kernels are built for.
+        for (runs, singles) in [(0, 1), (0, 2), (1, 0), (2, 0), (3, 0), (4, 0)] {
+            let tokens = runs * 16 + singles;
+            let (runs, singles) = if matrix { (runs, singles) } else { (0, tokens) };
+            // Asking for as many logits as tokens covers the output layer's batched kernels too.
+            for outputs in [1, tokens] {
+                let shape = Shape { tokens, runs, singles, outputs, loops: None, profiling: false };
+                if !self.recorded.contains_key(&shape) {
+                    self.record(shape)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn load_weights(&mut self, store: &Store) -> Result<()> {
@@ -401,7 +426,9 @@ impl GpuModel {
         let once = vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT;
         unsafe {
             dev.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(once))?;
+            full_barrier(dev, self.cmd);
             record(dev, self.cmd);
+            full_barrier(dev, self.cmd);
             dev.end_command_buffer(self.cmd)?;
         }
         self.run(self.cmd)
@@ -411,7 +438,9 @@ impl GpuModel {
         let dev = &self.gpu.dev;
         let cmds = [cmd];
         unsafe {
-            dev.queue_submit(self.gpu.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence)?;
+            let queue = self.gpu.queue.lock().unwrap();
+            dev.queue_submit(*queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence)?;
+            drop(queue);
             dev.wait_for_fences(&[self.fence], true, u64::MAX)?;
             dev.reset_fences(&[self.fence])?;
         }
@@ -438,6 +467,80 @@ impl GpuModel {
 
     pub fn plan(&self) -> &Plan {
         &self.plan
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.opt
+    }
+
+    /// Where a sequence's first `len` positions live: (buffer, offset, size) of each piece.
+    fn state_regions(&self, seq: usize, len: usize, loops: Option<usize>) -> Result<Vec<(vk::Buffer, u64, u64)>> {
+        ensure!(seq < self.opt.seqs && len <= self.opt.ctx, "sequence {seq} with {len} tokens is out of range");
+        let mut out = vec![];
+        for (s, (k, v)) in self.plan.states.iter().zip(&self.kv) {
+            let row = (s.head_dim * 2) as u64;
+            let head = cache_len(self.opt.ctx) as u64 * row;
+            for pass in 0..loops.unwrap_or(s.copies).min(s.copies) {
+                for h in 0..s.kv_heads {
+                    let at = ((pass * self.opt.seqs + seq) * s.kv_heads + h) as u64 * head;
+                    out.extend([(k.raw, at, len as u64 * row), (v.raw, at, len as u64 * row)]);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Copies a sequence's state to system memory. `loops` limits looped models to the passes used.
+    pub fn save_state(&self, seq: usize, len: usize, loops: Option<usize>) -> Result<Vec<u8>> {
+        let regions = self.state_regions(seq, len, loops)?;
+        let total: u64 = regions.iter().map(|r| r.2).sum();
+        let mut out = Vec::with_capacity(total as usize);
+        let staging = Buffer::new(&self.gpu, STAGING.min(total), true)?;
+        for (group, size) in chunks(&regions) {
+            self.submit(|dev, cmd| unsafe {
+                for &(buffer, offset, at, size) in &group {
+                    let region = [vk::BufferCopy { src_offset: offset, dst_offset: at, size }];
+                    dev.cmd_copy_buffer(cmd, buffer, staging.raw, &region);
+                }
+            })?;
+            out.extend_from_slice(&staging.bytes()[..size as usize]);
+        }
+        Ok(out)
+    }
+
+    /// Restores state saved by [`GpuModel::save_state`] into any sequence.
+    pub fn load_state(&self, seq: usize, len: usize, loops: Option<usize>, data: &[u8]) -> Result<()> {
+        let regions = self.state_regions(seq, len, loops)?;
+        let total: u64 = regions.iter().map(|r| r.2).sum();
+        ensure!(data.len() as u64 == total, "saved state has {} bytes, expected {total}", data.len());
+        let mut staging = Buffer::new(&self.gpu, STAGING.min(total), true)?;
+        let mut rest = data;
+        for (group, size) in chunks(&regions) {
+            let (now, later) = rest.split_at(size as usize);
+            staging.bytes_mut()[..now.len()].copy_from_slice(now);
+            rest = later;
+            self.submit(|dev, cmd| unsafe {
+                for &(buffer, offset, at, size) in &group {
+                    let region = [vk::BufferCopy { src_offset: at, dst_offset: offset, size }];
+                    dev.cmd_copy_buffer(cmd, staging.raw, buffer, &region);
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Copies the first `len` positions of one sequence to another without leaving the GPU.
+    pub fn copy_state(&self, from: usize, to: usize, len: usize, loops: Option<usize>) -> Result<()> {
+        if from == to || len == 0 {
+            return Ok(());
+        }
+        let (src, dst) = (self.state_regions(from, len, loops)?, self.state_regions(to, len, loops)?);
+        self.submit(|dev, cmd| unsafe {
+            for (s, d) in src.iter().zip(&dst) {
+                let region = [vk::BufferCopy { src_offset: s.1, dst_offset: d.1, size: s.2 }];
+                dev.cmd_copy_buffer(cmd, s.0, d.0, &region);
+            }
+        })
     }
 
     /// Processes tokens from any mix of sequences and returns logits for each token that asked for
@@ -586,6 +689,7 @@ impl GpuModel {
         let GpuModel { gpu, plan, opt, weights, slots, kv, ropes, quant, pipelines, .. } = self;
         let dev = &gpu.dev;
         unsafe { dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())? };
+        full_barrier(dev, cmd);
         // Offsets and lengths of the token lists written by `step`.
         let listed = shape.runs + shape.singles;
         let lists = [(shape.tokens, shape.runs), (shape.tokens + shape.runs, shape.singles)];
@@ -765,6 +869,28 @@ impl GpuModel {
     }
 }
 
+/// Splits regions into groups that each fit in the staging buffer. Adds the position within it.
+#[allow(clippy::type_complexity)]
+fn chunks(regions: &[(vk::Buffer, u64, u64)]) -> Vec<(Vec<(vk::Buffer, u64, u64, u64)>, u64)> {
+    let mut out = vec![];
+    let (mut group, mut used) = (vec![], 0);
+    for &(buffer, mut offset, mut size) in regions {
+        while size > 0 {
+            let n = size.min(STAGING - used);
+            group.push((buffer, offset, used, n));
+            (offset, size, used) = (offset + n, size - n, used + n);
+            if used == STAGING {
+                out.push((std::mem::take(&mut group), used));
+                used = 0;
+            }
+        }
+    }
+    if used > 0 {
+        out.push((group, used));
+    }
+    out
+}
+
 fn binary(f: Binary) -> u32 {
     match f {
         Binary::Add => 6,
@@ -776,7 +902,7 @@ impl Drop for GpuModel {
     fn drop(&mut self) {
         let dev = self.gpu.dev.clone();
         unsafe {
-            let _ = dev.queue_wait_idle(self.gpu.queue);
+            // Every submission is waited for, so nothing is still running.
             self.clear_recorded();
             for &p in self.pipelines.values() {
                 dev.destroy_pipeline(p, None);

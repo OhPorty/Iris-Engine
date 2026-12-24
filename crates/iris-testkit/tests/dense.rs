@@ -1,9 +1,8 @@
-use anyhow::Result;
 use iris_cpu::CpuModel;
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
 use iris_model::{Adapter, Attention, Loops, Plan, PlanBuilder, TensorKind, Token, Unary, blocks};
 use iris_store::{Format, SafeTensors, Store, Writer, quantize};
-use iris_testkit::{Report, conformance, difference, random_weights};
+use iris_testkit::{ExampleDecoder, Report, conformance, difference, random_weights};
 use serde_json::Value as Json;
 use std::{path::PathBuf, sync::Arc};
 
@@ -29,42 +28,11 @@ impl Drop for Temp {
     }
 }
 
-/// The example architecture: a plain pre-norm decoder. Also a template for real adapters.
-struct Decoder;
-impl Adapter for Decoder {
-    fn plan(&self, c: &Json) -> Result<Plan> {
-        let n = |k: &str| c[k].as_u64().unwrap_or_else(|| panic!("config has no {k}")) as usize;
-        let (width, eps) = (n("hidden_size"), c["rms_norm_eps"].as_f64().unwrap() as f32);
-        let attention = blocks::RotaryAttention {
-            heads: n("num_attention_heads"),
-            kv_heads: n("num_key_value_heads"),
-            head_dim: width / n("num_attention_heads"),
-            theta: c["rope_theta"].as_f64().unwrap() as f32,
-            qkv_bias: false,
-        };
-        let mut b = PlanBuilder::new(n("vocab_size"));
-        let mut x = b.embed("model.embed_tokens.weight", width);
-        for i in 0..n("num_hidden_layers") {
-            let p = format!("model.layers.{i}");
-            let h = b.rms_norm(x, &format!("{p}.input_layernorm.weight"), eps);
-            let h = blocks::rotary_attention(&mut b, h, &format!("{p}.self_attn"), &attention);
-            x = b.add(x, h);
-            let h = b.rms_norm(x, &format!("{p}.post_attention_layernorm.weight"), eps);
-            let h = blocks::gated_ffn(&mut b, h, &format!("{p}.mlp"), n("intermediate_size"), Unary::Silu);
-            x = b.add(x, h);
-        }
-        let x = b.outputs(x);
-        let x = b.rms_norm(x, "model.norm.weight", eps);
-        let logits = b.linear(x, "lm_head.weight", n("vocab_size"));
-        b.finish(logits)
-    }
-}
-
 #[test]
 fn matches_hugging_face() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let want: Json = serde_json::from_slice(&std::fs::read(dir.join("dense.json")).unwrap()).unwrap();
-    let plan = Decoder.plan(&want["config"]).unwrap();
+    let plan = ExampleDecoder.plan(&want["config"]).unwrap();
     let src = SafeTensors::open(&[dir.join("dense.safetensors")]).unwrap();
     let file = Temp::new("reference");
     let list: Vec<_> = plan
@@ -72,7 +40,7 @@ fn matches_hugging_face() {
         .iter()
         .map(|t| (t.name.clone(), if t.kind == TensorKind::Vector { Format::F32 } else { Format::Q8 }, t.rows, t.cols))
         .collect();
-    let mut w = Writer::create(&file.0, want["config"].clone(), &list).unwrap();
+    let mut w = Writer::create(&file.0, want["config"].clone(), &list, &[]).unwrap();
     for (name, format, rows, cols) in &list {
         w.write(&quantize(&src.read_f32(name).unwrap(), *rows, *cols, *format).unwrap()).unwrap();
     }

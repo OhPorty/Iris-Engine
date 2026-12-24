@@ -3,3 +3,5 @@ target/
 *.safetensors
 *.iris
 !crates/iris-testkit/tests/fixtures/*.safetensors
+models/
+cache/

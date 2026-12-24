@@ -1,0 +1,1389 @@
+//! The engine thread: owns every model on one GPU and decides what each step works on.
+use crate::{
+    Registry,
+    sample::{Sampler, Sampling},
+    text::{Format, Message, Text},
+};
+use anyhow::{Context, Result, anyhow, ensure};
+use iris_gpu::{Gpu, GpuModel, Options, Precision};
+use iris_model::{Plan, Token};
+use iris_store::Store;
+use llguidance::Matcher;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fmt, fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Folder of `.iris` files. A model's name is its file name without the extension.
+    pub models: PathBuf,
+    /// Folder for baked prompts.
+    pub cache: PathBuf,
+    /// Conversations kept in VRAM per model. Also the most requests that run at once.
+    pub seqs: usize,
+    /// Longest conversation in tokens.
+    pub ctx: usize,
+    /// Most tokens processed per step.
+    pub batch: usize,
+    /// Most prompt tokens per step while others are waiting for their next token.
+    pub shared_batch: usize,
+    /// Requests that may wait per model.
+    pub queue: usize,
+    /// Seconds without use before a model leaves VRAM.
+    pub hot_idle: f32,
+    /// Further seconds before it leaves system memory.
+    pub warm_idle: f32,
+    /// Keep a copy in system memory for fast reloading.
+    pub keep_warm: bool,
+    /// Keep layer inputs in floating point. Slower prompts, no rounding.
+    pub exact: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            models: "models".into(),
+            cache: "cache".into(),
+            seqs: 8,
+            ctx: 4096,
+            batch: 256,
+            shared_batch: 64,
+            queue: 256,
+            hot_idle: 60.0,
+            warm_idle: 600.0,
+            keep_warm: true,
+            exact: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// On disk only.
+    Cold,
+    /// In system memory.
+    Warm,
+    Loading,
+    /// In VRAM.
+    Ready,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Warm,
+    Ready,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// The request itself is wrong.
+    Invalid,
+    NotFound,
+    /// Too many requests are waiting.
+    Busy,
+    /// The prompt doesn't fit the context.
+    TooLong,
+    /// The model was unloaded on request.
+    Unloaded,
+    Internal,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Error {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Error {}
+
+fn fail<T>(code: ErrorCode, message: impl fmt::Display) -> Result<T, Error> {
+    Err(Error { code, message: message.to_string() })
+}
+
+fn invalid(e: anyhow::Error) -> Error {
+    Error { code: ErrorCode::Invalid, message: format!("{e:#}") }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// The model finished, hit a stop string, or completed the required format.
+    Stop,
+    /// `max_tokens` or the context limit was reached.
+    Length,
+    Cancelled,
+    Deadline,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Done {
+    pub reason: Reason,
+    pub prompt_tokens: usize,
+    /// Prompt tokens that didn't need processing because they were already cached.
+    pub cached_tokens: usize,
+    pub output_tokens: usize,
+    /// Output tokens dictated by the format, which cost almost nothing.
+    pub forced_tokens: usize,
+    /// Milliseconds from the request to the first new text, including any model loading.
+    pub first_token_ms: Option<f32>,
+    pub total_ms: f32,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Text(String),
+    Done(Done),
+    Error(Error),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Prompt {
+    /// Raw text, special tokens included. Don't put player text here unchecked.
+    Prompt(String),
+    /// A conversation, formatted by the model's chat template.
+    Messages(Vec<Message>),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Request {
+    pub model: String,
+    #[serde(flatten)]
+    pub prompt: Prompt,
+    /// Name of a baked prompt to put in front of `prompt`.
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: usize,
+    #[serde(flatten)]
+    pub sampling: Sampling,
+    #[serde(default)]
+    pub stop: Vec<String>,
+    #[serde(default)]
+    pub format: Option<Format>,
+    /// Higher goes first.
+    #[serde(default)]
+    pub priority: i32,
+    /// Stop after this long and keep what has been written.
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
+    /// Passes for looped models.
+    #[serde(default)]
+    pub loops: Option<usize>,
+}
+
+fn default_max_tokens() -> usize {
+    256
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelStatus {
+    pub name: String,
+    pub state: State,
+    pub bytes: u64,
+    pub leases: usize,
+    pub running: usize,
+    pub waiting: usize,
+    pub prefixes: Vec<String>,
+    /// Why the last load failed.
+    pub error: Option<String>,
+}
+
+type Sink = Box<dyn Fn(Event) + Send>;
+type StateSink = Box<dyn Fn(State, Option<&str>) + Send>;
+
+enum Work {
+    Generate {
+        matcher: Option<Matcher>,
+        sampler: Sampler,
+        max_tokens: usize,
+        stop: Vec<String>,
+    },
+    /// Process the prompt and save the result under this name.
+    Bake(String),
+}
+
+struct Job {
+    /// The model file this was prepared for.
+    fingerprint: String,
+    text: Arc<Text>,
+    tokens: Vec<u32>,
+    /// Passes, already checked against the model's limits.
+    loops: Option<usize>,
+    work: Work,
+    sink: Sink,
+    cancel: Arc<AtomicBool>,
+    priority: i32,
+    start: Instant,
+    deadline: Option<Instant>,
+}
+
+enum Cmd {
+    Job(String, Box<Job>),
+    Lease(String, u64, StateSink),
+    Release(String, u64),
+    Prewarm(String, Level),
+    Unload(String, mpsc::Sender<()>),
+    Status(mpsc::Sender<Vec<ModelStatus>>),
+    Forget(String, String, mpsc::Sender<bool>),
+    Loaded(String, u64, Loaded),
+    /// Only wakes the engine thread, so it notices a cancelled request.
+    Wake,
+    Stop,
+}
+
+struct Loaded {
+    fingerprint: String,
+    store: Option<Arc<Store>>,
+    hot: Result<Option<Box<GpuModel>>>,
+}
+
+/// What callers need to prepare a request without waiting for the engine thread.
+struct Info {
+    path: PathBuf,
+    ready: Mutex<Option<Prepared>>,
+    prefixes: Mutex<HashMap<String, Arc<Prefix>>>,
+}
+
+#[derive(Clone)]
+struct Prepared {
+    fingerprint: String,
+    text: Arc<Text>,
+    plan: Arc<Plan>,
+}
+
+struct Prefix {
+    tokens: Vec<u32>,
+    loops: Option<usize>,
+    path: PathBuf,
+    /// Where the state starts in the file.
+    at: u64,
+    data: Mutex<Option<Arc<Vec<u8>>>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PrefixHeader {
+    version: u32,
+    fingerprint: String,
+    loops: Option<usize>,
+    tokens: Vec<u32>,
+    bytes: u64,
+}
+
+/// Bump when the layout of saved state changes.
+const PREFIX_VERSION: u32 = 1;
+
+struct Shared {
+    registry: Registry,
+    config: Config,
+    models: Mutex<HashMap<String, Arc<Info>>>,
+}
+
+/// Handle to the engine. Cheap to clone; safe to use from any thread.
+#[derive(Clone)]
+pub struct Engine {
+    tx: mpsc::Sender<Cmd>,
+    shared: Arc<Shared>,
+    gpu_name: Arc<str>,
+    _stop: Arc<StopOnDrop>,
+}
+
+struct StopOnDrop(mpsc::Sender<Cmd>, Mutex<Option<thread::JoinHandle<()>>>);
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(Cmd::Stop);
+        if let Some(t) = self.1.lock().unwrap().take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Keeps a model from being unloaded for as long as it exists.
+pub struct Lease {
+    tx: mpsc::Sender<Cmd>,
+    model: String,
+    id: u64,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Cmd::Release(std::mem::take(&mut self.model), self.id));
+    }
+}
+
+/// A request in progress. Dropping it cancels the request.
+pub struct Running {
+    tx: mpsc::Sender<Cmd>,
+    cancel: Arc<AtomicBool>,
+}
+impl Running {
+    pub fn cancel(&self) {
+        if !self.cancel.swap(true, Ordering::Relaxed) {
+            let _ = self.tx.send(Cmd::Wake);
+        }
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && !s.starts_with('.')
+}
+
+impl Engine {
+    /// Opens a GPU (the first discrete one if `gpu` is `None`) and starts the engine thread.
+    pub fn start(gpu: Option<usize>, registry: Registry, config: Config) -> Result<Engine> {
+        ensure!(config.seqs > 0 && config.ctx > 1 && config.batch > 0, "seqs, ctx and batch must be positive");
+        ensure!(config.shared_batch > 0, "shared_batch must be positive");
+        ensure!(config.hot_idle >= 0.0 && config.warm_idle >= 0.0, "idle times can't be negative");
+        fs::read_dir(&config.models).with_context(|| format!("reading models folder {}", config.models.display()))?;
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared { registry, config, models: Mutex::default() });
+        let (opened, result) = mpsc::channel();
+        let (worker_shared, worker_tx) = (shared.clone(), tx.clone());
+        let t = thread::Builder::new().name("iris-engine".into()).spawn(move || {
+            let gpu = match Gpu::open(gpu) {
+                Ok(g) => g,
+                Err(e) => return drop(opened.send(Err(e))),
+            };
+            let _ = opened.send(Ok(gpu.caps.name.clone()));
+            let (shared, tx) = (worker_shared, worker_tx);
+            Worker { gpu, shared, tx, models: HashMap::new(), next_load: 0, loaders: vec![] }.run(rx)
+        })?;
+        let gpu_name = result.recv().context("the engine thread died")??;
+        let stop = StopOnDrop(tx.clone(), Mutex::new(Some(t)));
+        Ok(Engine { _stop: Arc::new(stop), tx, shared, gpu_name: gpu_name.into() })
+    }
+
+    pub fn gpu_name(&self) -> &str {
+        &self.gpu_name
+    }
+
+    /// Finds a model, noticing files added since the last call.
+    fn info(&self, name: &str) -> Result<Arc<Info>, Error> {
+        self.shared.scan();
+        match self.shared.models.lock().unwrap().get(name) {
+            Some(m) => Ok(m.clone()),
+            None => fail(ErrorCode::NotFound, format!("there is no model named {name:?}")),
+        }
+    }
+
+    fn send(&self, cmd: Cmd) -> Result<(), Error> {
+        self.tx.send(cmd).or_else(|_| fail(ErrorCode::Internal, "the engine has stopped"))
+    }
+
+    /// Loads a model and keeps it loaded until the lease is dropped. `on_state` hears every change,
+    /// starting with the current state, along with the reason if a load failed.
+    pub fn lease(&self, model: &str, on_state: impl Fn(State, Option<&str>) + Send + 'static) -> Result<Lease, Error> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        self.info(model)?;
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.send(Cmd::Lease(model.into(), id, Box::new(on_state)))?;
+        Ok(Lease { tx: self.tx.clone(), model: model.into(), id })
+    }
+
+    /// Starts loading without waiting. The idle timer applies as usual.
+    pub fn prewarm(&self, model: &str, level: Level) -> Result<(), Error> {
+        self.info(model)?;
+        self.send(Cmd::Prewarm(model.into(), level))
+    }
+
+    /// Frees a model now, ending its requests.
+    pub fn unload(&self, model: &str) -> Result<(), Error> {
+        self.info(model)?;
+        let (tx, rx) = mpsc::channel();
+        self.send(Cmd::Unload(model.into(), tx))?;
+        rx.recv().or_else(|_| fail(ErrorCode::Internal, "the engine has stopped"))
+    }
+
+    pub fn status(&self) -> Result<Vec<ModelStatus>, Error> {
+        self.shared.scan();
+        let (tx, rx) = mpsc::channel();
+        self.send(Cmd::Status(tx))?;
+        rx.recv().or_else(|_| fail(ErrorCode::Internal, "the engine has stopped"))
+    }
+
+    /// Starts writing. `sink` runs on the engine thread, so it must return quickly. It receives any
+    /// number of `Text` events, then exactly one `Done` or `Error`. Loads the model if needed.
+    pub fn generate(&self, r: Request, sink: impl Fn(Event) + Send + 'static) -> Result<Running, Error> {
+        let start = Instant::now();
+        let info = self.info(&r.model)?;
+        let p =
+            self.shared.prepare(&info).map_err(|e| Error { code: ErrorCode::Internal, message: format!("{e:#}") })?;
+        let mut loops = r.loops;
+        let mut tokens = vec![];
+        if let Some(name) = &r.prefix {
+            let Some(prefix) = self.shared.prefixes(&info, &p).get(name).cloned() else {
+                return fail(ErrorCode::NotFound, format!("there is no prefix named {name:?}"));
+            };
+            loops = loops.or(prefix.loops);
+            tokens = prefix.tokens.clone();
+        }
+        let encoded = match &r.prompt {
+            Prompt::Prompt(t) => p.text.encode(t, tokens.is_empty()),
+            Prompt::Messages(_) if r.prefix.is_some() => {
+                Err(anyhow!("`prefix` works with `prompt`; `messages` reuse baked prompts by themselves"))
+            }
+            Prompt::Messages(m) => p.text.chat(m, true),
+        };
+        tokens.extend(encoded.map_err(invalid)?);
+        if r.max_tokens == 0 {
+            return fail(ErrorCode::Invalid, "max_tokens must be at least 1");
+        }
+        if r.stop.iter().any(String::is_empty) {
+            return fail(ErrorCode::Invalid, "stop strings can't be empty");
+        }
+        let matcher = r.format.as_ref().map(|f| p.text.matcher(f)).transpose().map_err(invalid)?;
+        let work =
+            Work::Generate { matcher, sampler: Sampler::new(r.sampling), max_tokens: r.max_tokens, stop: r.stop };
+        let deadline = r.deadline_ms.map(|ms| start + Duration::from_millis(ms.min(86_400_000)));
+        self.submit(
+            r.model,
+            &p,
+            Job {
+                fingerprint: p.fingerprint.clone(),
+                text: p.text.clone(),
+                tokens,
+                loops,
+                work,
+                sink: Box::new(sink),
+                cancel: Arc::default(),
+                priority: r.priority,
+                start,
+                deadline,
+            },
+        )
+    }
+
+    /// Processes a prompt once and stores the result, so requests starting with it skip that work,
+    /// even after a restart. Finishes with `Done` or `Error`.
+    pub fn bake(
+        &self,
+        model: &str,
+        name: &str,
+        prompt: &Prompt,
+        loops: Option<usize>,
+        sink: impl Fn(Event) + Send + 'static,
+    ) -> Result<Running, Error> {
+        if !valid_name(name) {
+            return fail(ErrorCode::Invalid, "prefix names use up to 64 letters, digits, '-', '_' and '.'");
+        }
+        let info = self.info(model)?;
+        let p =
+            self.shared.prepare(&info).map_err(|e| Error { code: ErrorCode::Internal, message: format!("{e:#}") })?;
+        let tokens = match prompt {
+            Prompt::Prompt(t) => p.text.encode(t, true),
+            Prompt::Messages(m) => p.text.chat(m, false),
+        }
+        .map_err(invalid)?;
+        let work = Work::Bake(name.into());
+        self.submit(
+            model.into(),
+            &p,
+            Job {
+                fingerprint: p.fingerprint.clone(),
+                text: p.text.clone(),
+                tokens,
+                loops,
+                work,
+                sink: Box::new(sink),
+                cancel: Arc::default(),
+                priority: 0,
+                start: Instant::now(),
+                deadline: None,
+            },
+        )
+    }
+
+    /// Deletes a baked prompt. Returns whether it existed.
+    pub fn forget(&self, model: &str, name: &str) -> Result<bool, Error> {
+        let info = self.info(model)?;
+        let p = self.shared.prepare(&info).map_err(invalid)?;
+        self.shared.prefixes(&info, &p);
+        let (tx, rx) = mpsc::channel();
+        self.send(Cmd::Forget(model.into(), name.into(), tx))?;
+        rx.recv().or_else(|_| fail(ErrorCode::Internal, "the engine has stopped"))
+    }
+
+    fn submit(&self, model: String, p: &Prepared, mut job: Job) -> Result<Running, Error> {
+        if job.tokens.is_empty() {
+            return fail(ErrorCode::Invalid, "the prompt is empty");
+        }
+        let ctx = self.shared.config.ctx;
+        if job.tokens.len() >= ctx {
+            return fail(
+                ErrorCode::TooLong,
+                format!("the prompt has {} tokens; the context holds {ctx}", job.tokens.len()),
+            );
+        }
+        // Different spellings of the same setting must share cached work.
+        let mut resolved = None;
+        for s in p.plan.sections.iter().filter(|s| s.loops.max > 1) {
+            resolved = Some(s.loops.resolve(job.loops).map_err(invalid)?);
+        }
+        job.loops = resolved;
+        let running = Running { tx: self.tx.clone(), cancel: job.cancel.clone() };
+        self.send(Cmd::Job(model, Box::new(job)))?;
+        Ok(running)
+    }
+}
+
+impl Shared {
+    fn scan(&self) {
+        let Ok(dir) = fs::read_dir(&self.config.models) else { return };
+        let mut models = self.models.lock().unwrap();
+        for path in dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "iris")) {
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()).filter(|n| valid_name(n)) else { continue };
+            models
+                .entry(name.into())
+                .or_insert_with(|| Arc::new(Info { path, ready: Mutex::default(), prefixes: Mutex::default() }));
+        }
+        models.retain(|_, m| m.path.exists());
+    }
+
+    /// The tokenizer and plan, loaded on first use and again if the file is replaced.
+    fn prepare(&self, info: &Info) -> Result<Prepared> {
+        let store = Store::open(&info.path)?;
+        let mut ready = info.ready.lock().unwrap();
+        if let Some(p) = ready.as_ref().filter(|p| p.fingerprint == store.fingerprint()) {
+            return Ok(p.clone());
+        }
+        let plan = self.registry.plan(store.config())?;
+        let text = Text::load(&store, plan.vocab)?;
+        info.prefixes.lock().unwrap().clear();
+        let p = Prepared { fingerprint: store.fingerprint().into(), text: Arc::new(text), plan: Arc::new(plan) };
+        *ready = Some(p.clone());
+        Ok(p)
+    }
+
+    fn prefix_dir(&self, info: &Info) -> PathBuf {
+        self.config.cache.join(info.path.file_stem().unwrap_or_default())
+    }
+
+    /// Baked prompts for this exact model file, picking up any saved by an earlier run.
+    fn prefixes(&self, info: &Info, p: &Prepared) -> HashMap<String, Arc<Prefix>> {
+        let mut known = info.prefixes.lock().unwrap();
+        if known.is_empty() {
+            for path in fs::read_dir(self.prefix_dir(info)).into_iter().flatten().flatten().map(|e| e.path()) {
+                let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+                if path.extension().is_some_and(|e| e == "prefix") && valid_name(&name) {
+                    // Files from another model version, or damaged ones, are simply not used.
+                    if let Ok(prefix) = read_prefix(&path, &p.fingerprint, self.config.ctx, p.plan.vocab) {
+                        known.insert(name, Arc::new(prefix));
+                    }
+                }
+            }
+        }
+        known.clone()
+    }
+}
+
+fn read_prefix(path: &Path, fingerprint: &str, ctx: usize, vocab: usize) -> Result<Prefix> {
+    let mut f = fs::File::open(path)?;
+    let mut n = [0; 8];
+    f.read_exact(&mut n)?;
+    let (n, size) = (u64::from_le_bytes(n), f.metadata()?.len());
+    ensure!(n <= size - 8, "damaged");
+    let mut json = vec![0; n as usize];
+    f.read_exact(&mut json)?;
+    let h: PrefixHeader = serde_json::from_slice(&json)?;
+    ensure!(h.version == PREFIX_VERSION && h.fingerprint == fingerprint, "made for another model");
+    ensure!(h.bytes == size - 8 - n && h.tokens.len() < ctx, "doesn't fit");
+    ensure!(h.tokens.iter().all(|&t| (t as usize) < vocab), "damaged");
+    Ok(Prefix { tokens: h.tokens, loops: h.loops, path: path.into(), at: 8 + n, data: Mutex::default() })
+}
+
+impl Prefix {
+    fn data(&self) -> Result<Arc<Vec<u8>>> {
+        let mut d = self.data.lock().unwrap();
+        if let Some(d) = d.as_ref() {
+            return Ok(d.clone());
+        }
+        let all = fs::read(&self.path).with_context(|| format!("reading {}", self.path.display()))?;
+        ensure!(all.len() as u64 >= self.at, "{} is damaged", self.path.display());
+        let v = Arc::new(all[self.at as usize..].to_vec());
+        *d = Some(v.clone());
+        Ok(v)
+    }
+}
+
+/// A conversation held in VRAM.
+#[derive(Default)]
+struct Slot {
+    /// Tokens whose state is cached.
+    tokens: Vec<u32>,
+    loops: Option<usize>,
+    busy: bool,
+    used: u64,
+}
+
+struct Active {
+    job: Box<Job>,
+    slot: usize,
+    /// How many of `job.tokens` have been processed.
+    done: usize,
+    prompt: usize,
+    cached: usize,
+    forced: usize,
+    first: Option<Instant>,
+    writer: Writer,
+}
+
+/// Turns token bytes into text, holding back incomplete characters and possible stop strings.
+#[derive(Default)]
+struct Writer {
+    pending: Vec<u8>,
+}
+
+impl Writer {
+    /// Returns text that is safe to send and whether a stop string was completed.
+    fn push(&mut self, bytes: &[u8], stop: &[String]) -> (String, bool) {
+        self.pending.extend_from_slice(bytes);
+        let find = |hay: &[u8], s: &str| hay.windows(s.len()).position(|w| w == s.as_bytes());
+        if let Some(at) = stop.iter().filter_map(|s| find(&self.pending, s)).min() {
+            let text = String::from_utf8_lossy(&self.pending[..at]).into_owned();
+            self.pending.clear();
+            return (text, true);
+        }
+        let held = |s: &String| (1..s.len()).rev().find(|&n| self.pending.ends_with(&s.as_bytes()[..n])).unwrap_or(0);
+        let mut keep = self.pending.len() - stop.iter().map(held).max().unwrap_or(0);
+        if let Err(e) = std::str::from_utf8(&self.pending[..keep])
+            && e.error_len().is_none()
+        {
+            keep = e.valid_up_to(); // the rest is the start of a character
+        }
+        (String::from_utf8_lossy(&self.pending.drain(..keep).collect::<Vec<_>>()).into_owned(), false)
+    }
+
+    fn flush(&mut self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned()
+    }
+}
+
+struct Model {
+    info: Arc<Info>,
+    fingerprint: String,
+    store: Option<Arc<Store>>,
+    hot: Option<Box<GpuModel>>,
+    /// The load in progress, if any, and what it's for.
+    loading: Option<(u64, Level)>,
+    leases: HashMap<u64, StateSink>,
+    queue: Vec<Box<Job>>,
+    active: Vec<Active>,
+    slots: Vec<Slot>,
+    clock: u64,
+    /// When the model was last needed.
+    used: Instant,
+    error: Option<String>,
+    told: Option<State>,
+    /// Set after making room for this model once, so a load that can't fit doesn't retry forever.
+    retried: bool,
+}
+
+impl Model {
+    fn state(&self) -> State {
+        match (&self.hot, &self.loading, &self.store) {
+            (Some(_), ..) => State::Ready,
+            (_, Some(_), _) => State::Loading,
+            (_, _, Some(_)) => State::Warm,
+            _ => State::Cold,
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.leases.is_empty() && self.queue.is_empty() && self.active.is_empty()
+    }
+
+    /// Tells lease holders about a change.
+    fn announce(&mut self) {
+        let s = self.state();
+        if self.told != Some(s) || self.error.is_some() {
+            self.told = Some(s);
+            for sink in self.leases.values() {
+                sink(s, self.error.as_deref());
+            }
+        }
+    }
+
+    fn end(&mut self, i: usize, reason: Reason) {
+        let mut a = self.active.swap_remove(i);
+        if reason != Reason::Stop {
+            let rest = a.writer.flush();
+            if !rest.is_empty() {
+                (a.job.sink)(Event::Text(rest));
+            }
+        }
+        self.release(&a);
+        (a.job.sink)(Event::Done(done(&a.job, reason, a.prompt, a.cached, a.forced, a.first)));
+    }
+
+    /// Frees a conversation's slot, keeping its state for a follow-up.
+    fn release(&mut self, a: &Active) {
+        self.clock += 1;
+        let s = &mut self.slots[a.slot];
+        s.tokens = a.job.tokens[..a.done].to_vec();
+        s.busy = false;
+        s.used = self.clock;
+        self.used = Instant::now();
+    }
+
+    fn fail_all(&mut self, code: ErrorCode, message: &str) {
+        let e = Error { code, message: message.into() };
+        for j in self.queue.drain(..).chain(self.active.drain(..).map(|a| a.job)) {
+            (j.sink)(Event::Error(e.clone()));
+        }
+        self.slots.iter_mut().for_each(|s| *s = Slot::default());
+        self.used = Instant::now();
+    }
+}
+
+fn done(job: &Job, reason: Reason, prompt: usize, cached: usize, forced: usize, first: Option<Instant>) -> Done {
+    let ms = |t: Instant| (t - job.start).as_secs_f32() * 1e3;
+    Done {
+        reason,
+        prompt_tokens: prompt,
+        cached_tokens: cached,
+        output_tokens: job.tokens.len() - prompt,
+        forced_tokens: forced,
+        first_token_ms: first.map(ms),
+        total_ms: ms(Instant::now()),
+    }
+}
+
+struct Worker {
+    gpu: Arc<Gpu>,
+    shared: Arc<Shared>,
+    tx: mpsc::Sender<Cmd>,
+    models: HashMap<String, Model>,
+    next_load: u64,
+    loaders: Vec<thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    fn run(mut self, rx: mpsc::Receiver<Cmd>) {
+        self.serve(&rx);
+        for m in self.models.values_mut() {
+            m.fail_all(ErrorCode::Internal, "the server is shutting down");
+        }
+        // NVIDIA's driver can deadlock if the device is closed while a thread that used it is still
+        // exiting. So this thread opened it, outlives every loader, and closes it here.
+        for t in self.loaders.drain(..) {
+            let _ = t.join();
+        }
+    }
+
+    fn serve(&mut self, rx: &mpsc::Receiver<Cmd>) {
+        loop {
+            let busy = self.models.values().any(|m| m.hot.is_some() && !(m.active.is_empty() && m.queue.is_empty()));
+            let wait = if busy { Duration::ZERO } else { self.next_timer() };
+            let mut next = match rx.recv_timeout(wait) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            while let Some(c) = next {
+                if matches!(c, Cmd::Stop) {
+                    return;
+                }
+                self.handle(c);
+                next = rx.try_recv().ok();
+            }
+            self.expire();
+            let names: Vec<_> = self.models.keys().cloned().collect();
+            for name in names {
+                self.sweep(&name);
+                if let Err(e) = self.step(&name) {
+                    // The GPU state can't be trusted after a failed step.
+                    let m = self.models.get_mut(&name).unwrap();
+                    m.error = Some(format!("{e:#}"));
+                    m.hot = None;
+                    m.fail_all(ErrorCode::Internal, &format!("{e:#}"));
+                    m.announce();
+                }
+            }
+        }
+    }
+
+    fn model(&mut self, name: &str) -> Option<&mut Model> {
+        if !self.models.contains_key(name) {
+            let info = self.shared.models.lock().unwrap().get(name)?.clone();
+            let m = Model {
+                info,
+                fingerprint: String::new(),
+                store: None,
+                hot: None,
+                loading: None,
+                leases: HashMap::new(),
+                queue: vec![],
+                active: vec![],
+                slots: vec![],
+                clock: 0,
+                used: Instant::now(),
+                error: None,
+                told: None,
+                retried: false,
+            };
+            self.models.insert(name.into(), m);
+        }
+        self.models.get_mut(name)
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Job(name, job) => {
+                let limit = self.shared.config.queue;
+                let Some(m) = self.model(&name) else {
+                    return (job.sink)(Event::Error(Error {
+                        code: ErrorCode::NotFound,
+                        message: "the model was removed".into(),
+                    }));
+                };
+                if m.queue.len() >= limit {
+                    return (job.sink)(Event::Error(Error {
+                        code: ErrorCode::Busy,
+                        message: format!("{limit} requests are already waiting"),
+                    }));
+                }
+                if m.hot.is_some() && m.fingerprint != job.fingerprint {
+                    m.fail_all(ErrorCode::Unloaded, "the model file was replaced");
+                    (m.hot, m.store) = (None, None);
+                }
+                m.queue.push(job);
+                self.load(&name, Level::Ready);
+            }
+            Cmd::Lease(name, id, sink) => {
+                let Some(m) = self.model(&name) else { return };
+                m.leases.insert(id, sink);
+                m.told = None;
+                self.load(&name, Level::Ready);
+                let m = self.models.get_mut(&name).unwrap();
+                m.announce();
+            }
+            Cmd::Release(name, id) => {
+                if let Some(m) = self.models.get_mut(&name) {
+                    m.leases.remove(&id);
+                    m.used = Instant::now();
+                }
+            }
+            Cmd::Prewarm(name, level) => {
+                if let Some(m) = self.model(&name) {
+                    m.used = Instant::now();
+                    self.load(&name, level);
+                }
+            }
+            Cmd::Unload(name, reply) => {
+                if let Some(m) = self.models.get_mut(&name) {
+                    m.fail_all(ErrorCode::Unloaded, "the model was unloaded");
+                    (m.hot, m.store, m.loading) = (None, None, None);
+                    // Skipped if someone is using it right now; it is only a cache.
+                    m.info.ready.try_lock().map(|mut r| *r = None).ok();
+                    m.announce();
+                }
+                let _ = reply.send(());
+            }
+            Cmd::Status(reply) => {
+                let infos = self.shared.models.lock().unwrap().clone();
+                let mut out: Vec<_> = infos
+                    .into_iter()
+                    .map(|(name, info)| {
+                        let m = self.models.get(&name);
+                        let mut prefixes: Vec<_> = info.prefixes.lock().unwrap().keys().cloned().collect();
+                        prefixes.sort();
+                        ModelStatus {
+                            state: m.map_or(State::Cold, Model::state),
+                            bytes: fs::metadata(&info.path).map_or(0, |d| d.len()),
+                            leases: m.map_or(0, |m| m.leases.len()),
+                            running: m.map_or(0, |m| m.active.len()),
+                            waiting: m.map_or(0, |m| m.queue.len()),
+                            error: m.and_then(|m| m.error.clone()),
+                            prefixes,
+                            name,
+                        }
+                    })
+                    .collect();
+                out.sort_by(|a, b| a.name.cmp(&b.name));
+                let _ = reply.send(out);
+            }
+            Cmd::Forget(name, prefix, reply) => {
+                let info = self.shared.models.lock().unwrap().get(&name).cloned();
+                let gone = info.and_then(|i| i.prefixes.lock().unwrap().remove(&prefix));
+                let _ = reply.send(gone.is_some_and(|p| fs::remove_file(&p.path).is_ok()));
+            }
+            Cmd::Loaded(name, id, l) => self.loaded(&name, id, l),
+            Cmd::Wake | Cmd::Stop => {}
+        }
+    }
+
+    /// Starts loading in the background unless the model is already there or on its way.
+    fn load(&mut self, name: &str, level: Level) {
+        let m = self.models.get_mut(name).unwrap();
+        let there = m.hot.is_some() || (level == Level::Warm && m.store.is_some());
+        if there || m.loading.is_some_and(|(_, l)| l >= level) {
+            return;
+        }
+        self.next_load += 1;
+        let id = self.next_load;
+        m.loading = Some((id, level));
+        m.error = None;
+        m.announce();
+        let (gpu, shared, info, tx, store) =
+            (self.gpu.clone(), self.shared.clone(), m.info.clone(), self.tx.clone(), m.store.clone());
+        let name = name.to_string();
+        self.loaders.retain(|t| !t.is_finished());
+        self.loaders.push(thread::spawn(move || {
+            let mut out = Loaded { fingerprint: String::new(), store, hot: Ok(None) };
+            out.hot = (|| {
+                let c = &shared.config;
+                let prepared = shared.prepare(&info)?;
+                shared.prefixes(&info, &prepared);
+                // A copy in memory is only good while the file is the same.
+                let mut fresh = Store::open(&info.path)?;
+                out.fingerprint = fresh.fingerprint().into();
+                if out.store.as_ref().is_none_or(|s| s.fingerprint() != fresh.fingerprint()) {
+                    if c.keep_warm || level == Level::Warm {
+                        fresh.warm()?;
+                    }
+                    out.store = Some(Arc::new(fresh));
+                }
+                if level == Level::Warm {
+                    return Ok(None);
+                }
+                let precision = if c.exact { Precision::Exact } else { Precision::Fast };
+                let opt = Options { seqs: c.seqs, ctx: c.ctx, batch: c.batch, precision, ..Default::default() };
+                let store = out.store.as_ref().unwrap();
+                Ok(Some(Box::new(GpuModel::load(&gpu, (*prepared.plan).clone(), store, opt)?)))
+            })();
+            if !shared.config.keep_warm && level == Level::Ready {
+                out.store = None;
+            }
+            drop(gpu);
+            let _ = tx.send(Cmd::Loaded(name, id, out));
+        }));
+    }
+
+    fn loaded(&mut self, name: &str, id: u64, l: Loaded) {
+        let seqs = self.shared.config.seqs;
+        let Some(m) = self.models.get_mut(name) else { return };
+        if m.loading.is_none_or(|(i, _)| i != id) {
+            return; // unloaded, or replaced by a later load, in the meantime
+        }
+        m.loading = None;
+        m.store = l.store;
+        m.fingerprint = l.fingerprint;
+        match l.hot {
+            Ok(hot) => {
+                if hot.is_some() {
+                    m.hot = hot;
+                    m.slots = (0..seqs).map(|_| Slot::default()).collect();
+                    m.retried = false;
+                }
+                m.used = Instant::now();
+                m.announce();
+            }
+            Err(e) => {
+                // Another idle model may be in the way.
+                let retry = !m.retried;
+                let mut freed = false;
+                if retry {
+                    for (_, o) in self.models.iter_mut().filter(|(n, o)| *n != name && o.hot.is_some() && o.idle()) {
+                        o.hot = None;
+                        o.announce();
+                        freed = true;
+                    }
+                }
+                let m = self.models.get_mut(name).unwrap();
+                if freed {
+                    m.retried = true;
+                    return self.load(name, Level::Ready);
+                }
+                m.retried = false;
+                let e = format!("loading {name}: {e:#}");
+                m.error = Some(e.clone());
+                m.fail_all(ErrorCode::Internal, &e);
+                m.announce();
+            }
+        }
+    }
+
+    /// Time until something needs attention without a command arriving.
+    fn next_timer(&self) -> Duration {
+        let c = &self.shared.config;
+        let now = Instant::now();
+        let mut wait = Duration::from_secs(3600);
+        for m in self.models.values() {
+            if m.idle() && m.loading.is_none() && (m.hot.is_some() || m.store.is_some()) {
+                let limit = if m.hot.is_some() { c.hot_idle } else { c.hot_idle + c.warm_idle };
+                wait = wait.min((m.used + Duration::from_secs_f32(limit)).saturating_duration_since(now));
+            }
+            for j in &m.queue {
+                wait = wait.min(j.deadline.map_or(wait, |d| d.saturating_duration_since(now)));
+            }
+        }
+        wait
+    }
+
+    /// Unloads models nobody has used for a while.
+    fn expire(&mut self) {
+        let c = &self.shared.config;
+        for m in self.models.values_mut().filter(|m| m.idle() && m.loading.is_none()) {
+            let idle = m.used.elapsed().as_secs_f32();
+            if m.hot.is_some() && idle >= c.hot_idle {
+                m.hot = None;
+                m.announce();
+            }
+            if m.hot.is_none() && m.store.is_some() && idle >= c.hot_idle + c.warm_idle {
+                m.store = None;
+                m.info.ready.try_lock().map(|mut r| *r = None).ok();
+                m.info.prefixes.lock().unwrap().values().for_each(|p| *p.data.lock().unwrap() = None);
+                m.announce();
+            }
+        }
+    }
+
+    /// Ends requests that were cancelled or ran out of time.
+    fn sweep(&mut self, name: &str) {
+        let m = self.models.get_mut(name).unwrap();
+        let now = Instant::now();
+        let over = |j: &Job| {
+            if j.cancel.load(Ordering::Relaxed) {
+                Some(Reason::Cancelled)
+            } else {
+                j.deadline.filter(|d| now >= *d).map(|_| Reason::Deadline)
+            }
+        };
+        for i in (0..m.queue.len()).rev() {
+            if let Some(r) = over(&m.queue[i]) {
+                let j = m.queue.remove(i);
+                (j.sink)(Event::Done(done(&j, r, j.tokens.len(), 0, 0, None)));
+                m.used = now;
+            }
+        }
+        for i in (0..m.active.len()).rev() {
+            if let Some(r) = over(&m.active[i].job) {
+                m.end(i, r);
+            }
+        }
+    }
+
+    /// Gives waiting requests a slot, reusing the longest cached start of each prompt.
+    fn admit(m: &mut Model) -> Result<()> {
+        m.queue.sort_by_key(|j| std::cmp::Reverse(j.priority)); // stable, so equals stay in order
+        while !m.queue.is_empty() && m.slots.iter().any(|s| !s.busy) {
+            let job = m.queue.remove(0);
+            // At least one token must be processed to get logits.
+            let most = job.tokens.len() - matches!(job.work, Work::Generate { .. }) as usize;
+            let common = |t: &[u32]| t.iter().zip(&job.tokens[..most]).take_while(|(a, b)| a == b).count();
+            let mut best = (0, None); // (length, slot)
+            for (i, s) in m.slots.iter().enumerate().filter(|(_, s)| s.loops == job.loops) {
+                let n = match m.active.iter().find(|a| a.slot == i) {
+                    Some(a) => common(&a.job.tokens[..a.done]),
+                    None => common(&s.tokens),
+                };
+                if n > best.0 {
+                    best = (n, Some(i));
+                }
+            }
+            let baked = m
+                .info
+                .prefixes
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|p| p.loops == job.loops)
+                .map(|p| (common(&p.tokens), p.clone()))
+                .max_by_key(|p| p.0);
+            let oldest = (0..m.slots.len())
+                .filter(|&i| !m.slots[i].busy)
+                .min_by_key(|&i| (!m.slots[i].tokens.is_empty(), m.slots[i].used))
+                .unwrap();
+            let hot = m.hot.as_ref().unwrap();
+            let (slot, cached) = match (best, baked) {
+                // Restoring costs a copy from system memory, so it has to save something.
+                (b, Some((n, p))) if n > b.0 => match p.data().and_then(|d| {
+                    // Saved state covers the whole prefix; the unused tail is overwritten later.
+                    hot.load_state(oldest, p.tokens.len(), p.loops, &d)
+                }) {
+                    Ok(()) => (oldest, n),
+                    Err(_) => (oldest, 0), // a damaged file only costs time
+                },
+                // Continuing a conversation: take over its slot. If only its beginning matches, copy
+                // that instead so the conversation itself stays cached.
+                ((n, Some(i)), _) if !m.slots[i].busy && n * 2 >= m.slots[i].tokens.len() => (i, n),
+                ((n, Some(i)), _) => {
+                    hot.copy_state(i, oldest, n, job.loops)?;
+                    (oldest, n)
+                }
+                _ => (oldest, 0),
+            };
+            m.slots[slot] = Slot { tokens: vec![], loops: job.loops, busy: true, used: 0 };
+            let prompt = job.tokens.len();
+            m.active.push(Active {
+                job,
+                slot,
+                done: cached,
+                prompt,
+                cached,
+                forced: 0,
+                first: None,
+                writer: Writer::default(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Processes one batch for a model and hands out the results.
+    fn step(&mut self, name: &str) -> Result<()> {
+        let config = &self.shared.config;
+        let m = self.models.get_mut(name).unwrap();
+        if m.hot.is_none() {
+            return Ok(());
+        }
+        Self::admit(m)?;
+        if m.active.is_empty() {
+            return Ok(());
+        }
+        // A fully cached prompt being baked has nothing left to process.
+        for i in (0..m.active.len()).rev() {
+            if m.active[i].done == m.active[i].job.tokens.len() {
+                Self::finish_bake(&self.shared, m, i)?;
+            }
+        }
+        if m.active.is_empty() {
+            return Ok(());
+        }
+        // One step uses one loop count. Taking turns by age keeps mixed settings fair.
+        m.active.sort_by_key(|a| std::cmp::Reverse(a.job.priority));
+        m.clock += 1;
+        let mut kinds: Vec<_> = m.active.iter().map(|a| a.job.loops).collect();
+        kinds.sort();
+        kinds.dedup();
+        let loops = kinds[m.clock as usize % kinds.len()];
+
+        // Requests that are writing go first: one token each, or a few when the format forces them.
+        let writing = |a: &Active| a.done >= a.prompt;
+        let mut share: Vec<(usize, usize)> = vec![];
+        let mut room = config.batch;
+        for (i, a) in m.active.iter().enumerate().filter(|(_, a)| a.job.loops == loops && writing(a)) {
+            let n = (a.job.tokens.len() - a.done).min(room);
+            share.push((i, n));
+            room -= n;
+        }
+        if !share.is_empty() {
+            room = room.min(config.shared_batch);
+        }
+        for (i, a) in m.active.iter().enumerate().filter(|(_, a)| a.job.loops == loops && !writing(a)) {
+            let n = (a.job.tokens.len() - a.done).min(room);
+            share.push((i, n));
+            room -= n;
+        }
+        share.retain(|s| s.1 > 0);
+        let mut batch = vec![];
+        for &(i, n) in &share {
+            let a = &m.active[i];
+            let last = a.job.tokens.len() - 1;
+            let logits = matches!(a.job.work, Work::Generate { .. });
+            batch.extend((a.done..a.done + n).map(|p| Token {
+                id: a.job.tokens[p],
+                seq: a.slot as u32,
+                pos: p as u32,
+                logits: logits && p == last,
+            }));
+        }
+        let mut rows = m.hot.as_mut().unwrap().forward(&batch, loops)?.into_iter();
+
+        let mut ended = vec![];
+        let mut picking = vec![None; m.active.len()];
+        for (i, n) in share {
+            let a = &mut m.active[i];
+            a.done += n;
+            if a.done == a.job.tokens.len() {
+                match a.job.work {
+                    Work::Bake(_) => ended.push((i, None)),
+                    Work::Generate { .. } => picking[i] = rows.next(),
+                }
+            }
+        }
+        // Choosing tokens is CPU work that would otherwise grow with every player.
+        let ctx = config.ctx;
+        let picked: Vec<_> = m
+            .active
+            .par_iter_mut()
+            .zip(picking)
+            .enumerate()
+            .filter_map(|(i, (a, logits))| logits.map(|mut l| advance(a, &mut l, ctx).map(|r| (i, r))))
+            .collect::<Result<_>>()?;
+        ended.extend(picked.into_iter().filter(|(_, r)| r.is_some()));
+        ended.sort_by_key(|e| std::cmp::Reverse(e.0));
+        for (i, reason) in ended {
+            match reason {
+                Some(r) => m.end(i, r),
+                None => Self::finish_bake(&self.shared, m, i)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_bake(shared: &Shared, m: &mut Model, i: usize) -> Result<()> {
+        let a = &m.active[i];
+        let Work::Bake(name) = &a.job.work else { return Ok(()) };
+        let (tokens, loops) = (&a.job.tokens, a.job.loops);
+        let data = m.hot.as_ref().unwrap().save_state(a.slot, tokens.len(), loops)?;
+        let saved = (|| {
+            let fingerprint = m.fingerprint.clone();
+            let h = PrefixHeader {
+                version: PREFIX_VERSION,
+                fingerprint,
+                loops,
+                tokens: tokens.clone(),
+                bytes: data.len() as u64,
+            };
+            let json = serde_json::to_vec(&h)?;
+            let dir = shared.prefix_dir(&m.info);
+            fs::create_dir_all(&dir)?;
+            let (path, part) = (dir.join(format!("{name}.prefix")), dir.join(format!("{name}.part")));
+            fs::write(&part, [&(json.len() as u64).to_le_bytes()[..], &json, &data].concat())?;
+            fs::rename(&part, &path)?;
+            anyhow::Ok(Prefix {
+                tokens: tokens.clone(),
+                loops,
+                path,
+                at: 8 + json.len() as u64,
+                data: Mutex::new(Some(Arc::new(data))),
+            })
+        })();
+        match saved {
+            Ok(p) => {
+                m.info.prefixes.lock().unwrap().insert(name.clone(), Arc::new(p));
+                m.end(i, Reason::Stop);
+            }
+            // A full disk is no reason to stop serving.
+            Err(e) => {
+                let a = m.active.swap_remove(i);
+                m.release(&a);
+                (a.job.sink)(Event::Error(Error {
+                    code: ErrorCode::Internal,
+                    message: format!("saving the prefix: {e:#}"),
+                }));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Picks the next token and sends any new text. Returns why the request ended, if it did.
+fn advance(a: &mut Active, logits: &mut [f32], ctx: usize) -> Result<Option<Reason>> {
+    let Work::Generate { matcher, sampler, max_tokens, stop } = &mut a.job.work else { unreachable!() };
+    let text = &a.job.text;
+    let written = &a.job.tokens[a.prompt..];
+    let picked = match matcher {
+        Some(m) => {
+            let mask = m.compute_mask().map_err(|e| anyhow!("applying the output format: {e}"))?;
+            sampler.pick(logits, written, |t| mask.is_allowed(t))
+        }
+        None => sampler.pick(logits, written, |_| true),
+    };
+    let token = picked.context("the model produced no usable output")?;
+    if text.ends.contains(&token) {
+        return Ok(finish(a, Reason::Stop));
+    }
+    let mut new = vec![token];
+    let mut complete = false;
+    if let Some(m) = matcher {
+        m.consume_token(token).map_err(|e| anyhow!("applying the output format: {e}"))?;
+        if !m.is_stopped() {
+            new.extend(m.consume_ff_tokens());
+        }
+        complete = m.is_stopped();
+    }
+    let mut out = String::new();
+    let mut reason = None;
+    for (i, &t) in new.iter().enumerate() {
+        if text.ends.contains(&t) {
+            reason = Some(Reason::Stop);
+            break;
+        }
+        a.job.tokens.push(t);
+        a.forced += (i > 0) as usize;
+        let (s, stopped) = a.writer.push(text.bytes(t), stop);
+        out += &s;
+        if stopped {
+            reason = Some(Reason::Stop);
+            break;
+        }
+        if a.job.tokens.len() - a.prompt >= *max_tokens || a.job.tokens.len() >= ctx {
+            // Reaching the limit on the very last token still counts as complete.
+            reason = Some(if complete && i + 1 == new.len() { Reason::Stop } else { Reason::Length });
+            break;
+        }
+    }
+    if reason.is_none() && complete {
+        reason = Some(Reason::Stop);
+    }
+    if !out.is_empty() {
+        a.first.get_or_insert_with(Instant::now);
+        (a.job.sink)(Event::Text(out));
+    }
+    Ok(reason.and_then(|r| finish(a, r)))
+}
+
+/// Sends text held back in case it began a stop string.
+fn finish(a: &mut Active, reason: Reason) -> Option<Reason> {
+    let rest = a.writer.flush();
+    if !rest.is_empty() {
+        a.first.get_or_insert_with(Instant::now);
+        (a.job.sink)(Event::Text(rest));
+    }
+    Some(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_held_back_only_when_needed() {
+        let stop = vec!["END".to_string()];
+        let mut w = Writer::default();
+        assert_eq!(w.push("caf\u{e9}".as_bytes().split_at(4).0, &stop), ("caf".into(), false));
+        assert_eq!(w.push(&[0xA9], &stop), ("\u{e9}".into(), false));
+        assert_eq!(w.push(b" E", &stop), (" ".into(), false));
+        assert_eq!(w.push(b"Nx", &stop), ("ENx".into(), false));
+        assert_eq!(w.push(b"okEN", &stop), ("ok".into(), false));
+        assert_eq!(w.push(b"D!", &stop), ("".into(), true));
+        assert_eq!(w.push(&[0xFF, b'a'], &[]), ("\u{FFFD}a".into(), false));
+    }
+
+    #[test]
+    fn names_cannot_leave_their_folder() {
+        for bad in ["", "..", "a/b", ".hidden", "a\\b", "é"] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+        assert!(valid_name("shop-keeper_2.v1"));
+    }
+}

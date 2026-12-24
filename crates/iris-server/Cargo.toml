@@ -1,0 +1,22 @@
+[package]
+name = "iris-server"
+description = "Network server for Iris"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iris-runtime.workspace = true
+iris-model.workspace = true
+iris-gpu.workspace = true
+iris-store.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum = { version = "0.8.9", features = ["ws"] }
+tokio = { version = "1.55.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+iris-testkit = { path = "../iris-testkit" }
+futures-util = "0.3.34"
+tokio-tungstenite = "0.30.0"

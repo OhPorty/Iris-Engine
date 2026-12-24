@@ -1,0 +1,3 @@
+# GPU tests share one device, so they run one at a time.
+[env]
+RUST_TEST_THREADS = "1"

@@ -3,8 +3,9 @@
 use anyhow::{Result, ensure};
 use iris_cpu::CpuModel;
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
-use iris_model::{Plan, TensorKind, Token};
+use iris_model::{Adapter, Plan, PlanBuilder, TensorKind, Token, Unary, blocks};
 use iris_store::{Format, Store, Writer, quantize};
+use serde_json::{Value as Json, json};
 use std::{path::Path, sync::Arc};
 
 /// Small, repeatable random number generator.
@@ -30,10 +31,21 @@ impl Rng {
 
 /// Writes a `.iris` file with random weights for `plan`.
 pub fn random_weights(plan: &Plan, path: &Path, format: Format, seed: u64) -> Result<()> {
+    random_model(plan, serde_json::Value::Null, &[], path, format, seed)
+}
+
+fn random_model(
+    plan: &Plan,
+    config: Json,
+    attachments: &[(&str, &[u8])],
+    path: &Path,
+    format: Format,
+    seed: u64,
+) -> Result<()> {
     let mut rng = Rng(seed | 1);
     let kind = |k| if k == TensorKind::Vector { Format::F32 } else { format };
     let list: Vec<_> = plan.tensors.iter().map(|t| (t.name.clone(), kind(t.kind), t.rows, t.cols)).collect();
-    let mut w = Writer::create(path, serde_json::Value::Null, &list)?;
+    let mut w = Writer::create(path, config, &list, attachments)?;
     for (_, format, rows, cols) in &list {
         // Keeps activations near 1 through many layers; vectors are scales, so they sit around 1.
         let (size, center) = if *format == Format::F32 { (0.2, 1.0) } else { (1.7 / (*cols as f32).sqrt(), 0.0) };
@@ -74,6 +86,8 @@ pub struct Report {
     pub cached: f32,
     /// Three sequences mixed in one batch against each on its own.
     pub batched: f32,
+    /// Continuing from a saved and copied state.
+    pub restored: f32,
 }
 
 /// Runs every check on one plan. `loops` applies to looped models only.
@@ -122,10 +136,131 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
         }
     }
     let batched = difference(&expect, &fresh.forward(&mixed, loops)?);
-    let r = Report { exact: e, fast: f, fallback: b, cached, batched };
+    // Move the first sequence elsewhere part-way through, by way of system memory and on the GPU.
+    let mut moved = load(Precision::Exact)?;
+    let (head, tail) = prompts[0].split_at(40);
+    moved.forward(head, loops)?;
+    let saved = moved.save_state(0, 40, loops)?;
+    moved.load_state(2, 40, loops, &saved)?;
+    moved.copy_state(2, 1, 40, loops)?;
+    let mut restored = 0f32;
+    for seq in [2, 1] {
+        let tail: Vec<_> = tail.iter().map(|t| Token { seq, ..*t }).collect();
+        restored = restored.max(difference(&want[0][40..], &moved.forward(&tail, loops)?));
+    }
+
+    let r = Report { restored, exact: e, fast: f, fallback: b, cached, batched };
     ensure!(
-        e < EXACT_LIMIT && cached < EXACT_LIMIT && batched < EXACT_LIMIT && f.max(b) < FAST_LIMIT,
+        e < EXACT_LIMIT && cached < EXACT_LIMIT && batched.max(restored) < EXACT_LIMIT && f.max(b) < FAST_LIMIT,
         "backends disagree: {r:?}"
     );
     Ok(r)
+}
+
+/// The example architecture: a plain pre-norm decoder. Also a template for real adapters.
+pub struct ExampleDecoder;
+impl Adapter for ExampleDecoder {
+    fn plan(&self, c: &Json) -> Result<Plan> {
+        let n = |k: &str| c[k].as_u64().unwrap_or_else(|| panic!("config has no {k}")) as usize;
+        let (width, eps) = (n("hidden_size"), c["rms_norm_eps"].as_f64().unwrap() as f32);
+        let attention = blocks::RotaryAttention {
+            heads: n("num_attention_heads"),
+            kv_heads: n("num_key_value_heads"),
+            head_dim: width / n("num_attention_heads"),
+            theta: c["rope_theta"].as_f64().unwrap() as f32,
+            qkv_bias: false,
+        };
+        let mut b = PlanBuilder::new(n("vocab_size"));
+        let mut x = b.embed("model.embed_tokens.weight", width);
+        for i in 0..n("num_hidden_layers") {
+            let p = format!("model.layers.{i}");
+            let h = b.rms_norm(x, &format!("{p}.input_layernorm.weight"), eps);
+            let h = blocks::rotary_attention(&mut b, h, &format!("{p}.self_attn"), &attention);
+            x = b.add(x, h);
+            let h = b.rms_norm(x, &format!("{p}.post_attention_layernorm.weight"), eps);
+            let h = blocks::gated_ffn(&mut b, h, &format!("{p}.mlp"), n("intermediate_size"), Unary::Silu);
+            x = b.add(x, h);
+        }
+        let x = b.outputs(x);
+        let x = b.rms_norm(x, "model.norm.weight", eps);
+        let logits = b.linear(x, "lm_head.weight", n("vocab_size"));
+        b.finish(logits)
+    }
+}
+
+pub const EXAMPLE_ARCHITECTURE: &str = "ExampleDecoder";
+
+pub const CHAT_TEMPLATE: &str = "{%- for m in messages %}<|start|>{{ m.role }}\n{{ m.content.strip() }}<|end|>\n{% endfor %}\
+{%- if add_generation_prompt %}<|start|>assistant\n{% endif %}";
+
+/// A tokenizer with one token per byte, plus `<|start|>` (256) and `<|end|>` (257).
+pub fn byte_tokenizer() -> Json {
+    // GPT-2's mapping from bytes to printable characters.
+    let plain = |b: u32| (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+    let mut spare = 256;
+    let vocab: serde_json::Map<String, Json> = (0..256u32)
+        .map(|b| {
+            let c = if plain(b) {
+                b
+            } else {
+                spare += 1;
+                spare - 1
+            };
+            (char::from_u32(c).unwrap().to_string(), b.into())
+        })
+        .collect();
+    let special = |id: u32, content: &str| {
+        json!({ "id": id, "content": content, "single_word": false, "lstrip": false, "rstrip": false,
+                "normalized": false, "special": true })
+    };
+    let bytes = json!({ "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false });
+    json!({
+        "version": "1.0", "truncation": null, "padding": null, "normalizer": null, "post_processor": null,
+        "added_tokens": [special(256, "<|start|>"), special(257, "<|end|>")],
+        "pre_tokenizer": bytes, "decoder": bytes,
+        "model": { "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+                   "end_of_word_suffix": null, "fuse_unk": false, "vocab": vocab, "merges": [] },
+    })
+}
+
+/// Writes a complete tiny model: random weights, tokenizer and chat template. It writes nonsense,
+/// but everything around it behaves as with a real one.
+pub fn tiny_model(path: &Path, seed: u64) -> Result<()> {
+    example_model(path, seed, Format::Q8, [260, 64, 128, 2, 4, 2])
+}
+
+/// Like [`tiny_model`], but with 1.63 billion parameters, for measuring speed.
+pub fn large_model(path: &Path, format: Format) -> Result<()> {
+    example_model(path, 1, format, [65536, 2048, 5888, 32, 32, 8])
+}
+
+fn example_model(path: &Path, seed: u64, format: Format, sizes: [usize; 6]) -> Result<()> {
+    let [vocab, width, ffn, layers, heads, kv_heads] = sizes;
+    let config = json!({
+        "architectures": [EXAMPLE_ARCHITECTURE], "vocab_size": vocab, "hidden_size": width, "intermediate_size": ffn,
+        "num_hidden_layers": layers, "num_attention_heads": heads, "num_key_value_heads": kv_heads,
+        "rms_norm_eps": 1e-5, "rope_theta": 10000.0, "eos_token_id": 257,
+    });
+    let plan = ExampleDecoder.plan(&config)?;
+    let tokenizer = byte_tokenizer().to_string();
+    let files: [(&str, &[u8]); 2] =
+        [("tokenizer.json", tokenizer.as_bytes()), ("chat_template.jinja", CHAT_TEMPLATE.as_bytes())];
+    random_model(&plan, config, &files, path, format, seed)
+}
+
+/// A temporary folder, removed on drop.
+pub struct TempDir(pub std::path::PathBuf);
+impl TempDir {
+    pub fn new() -> Result<TempDir> {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("iris-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&p)?;
+        Ok(TempDir(p))
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }

@@ -5,8 +5,8 @@ machine from the game (LAN in development, cloud in production), so it never com
 game for VRAM or frame time. The Unreal plugin will live in its own repository and talk to Iris
 over the network protocol described here.
 
-Status: the dense path works on the GPU, including looped sections and batches that mix sequences. There is no
-server, tokenizer, sampler or converter tool yet. `spikes/vulkan-kernels` is the original kernel test.
+Status: dense and looped models work end to end, from a network request to generated text. MoE, Engram and linear
+attention are designed but not built. `spikes/vulkan-kernels` is the original kernel test.
 
 ## Decisions
 
@@ -23,13 +23,12 @@ server, tokenizer, sampler or converter tool yet. `spikes/vulkan-kernels` is the
 ## Crates
 
 ```
-iris-server    planned   network protocol, auth, sessions
-iris-runtime   planned   model lifecycle, scheduler, state cache, constrained decoding
+iris-server    working   HTTP and WebSocket, access token, command line
+iris-runtime   working   model lifecycle, scheduler, prompt cache, constrained decoding, converter
 iris-model     working   adapter API, block library, plan builder
 iris-store     working   .iris files, quantization, safetensors reading; Engram reads planned
 iris-gpu       working   Vulkan device, memory, kernels, executor
 iris-cpu       working   reference backend
-iris-convert   planned   safetensors -> .iris command-line tool
 iris-testkit   working   conformance tests and benchmark
 ```
 
@@ -66,18 +65,8 @@ only rotary positions and RMS normalization are built in.
 
 ### Adding a model with a coding agent
 
-The README will contain a prompt to paste into any capable coding agent along with a Hugging Face
-link. It will direct the agent to:
-
-1. Read the model's config, tensor list, reference code and license.
-2. List every block it needs and mark which ones Iris already has.
-3. Write the adapter in a crate of its own, outside the engine.
-4. Run `iris-testkit` and fix failures until everything passes.
-5. Report anything unsupported instead of approximating it.
-
-The agent must ask before downloading weights. Most tests don't need them: `iris-testkit` builds a
-tiny random-weight version of the architecture and compares it with the original reference code,
-layer by layer. It also checks that batched, cached and single-request runs agree.
+[README.md](README.md) has a prompt to give a coding agent along with a Hugging Face link. The adapter lives in a crate of
+its own, next to Iris, with a `main` that registers it and calls `iris_server::main`.
 
 ## Sequence state
 
@@ -111,33 +100,39 @@ over 10 points on GSM8K [2], so Iris won't offer it.
 ## Loading and unloading
 
 ```
-Cold (disk) -> Warm (system RAM) -> Hot (VRAM)
+Cold (disk) -> Warm (system RAM) -> Ready (VRAM)
 ```
 
-- The game holds a **lease** while a feature is open. When the last lease ends, an idle timer starts;
-  on expiry the model drops to Warm, then Cold. A crashed client's lease expires by itself.
-- `prewarm` lets the game start loading before the player opens the feature.
-- `.iris` files are aligned and already in GPU layout, so loading is a straight copy. Disk speed is
-  the limit: 5 GB at 3 GB/s takes about 1.7 s from Cold.
-- Compiled pipelines are cached on disk per GPU and driver.
+- A client holds a **lease** while a feature is open. Leases belong to a connection, so a crashed game releases them.
+- Without leases or requests, a model leaves VRAM after `hot_idle` seconds and system RAM after `warm_idle` more.
+- Loading runs on its own thread, so other models keep answering. If VRAM runs out, idle models are dropped and the load is
+  tried once more.
+- Kernels are compiled during loading, not during someone's first request.
+- `.iris` files are already in GPU layout and carry the tokenizer and chat template. Replacing a file is noticed.
 
-## Game features
+## The engine thread
 
-- **Baked prefixes:** a static prompt is processed once and its snapshot saved. The key covers the model,
-  quantization, tokens, loop count and engine version. Pinned prefixes are never evicted.
-- **Constrained decoding:** JSON Schema, grammars, and fixed choices. Where only one token is legal,
-  sampling is skipped.
-- **Scheduling:** each request has a priority and optional deadline. Prefill is split into chunks so a
-  long prompt can't stall other players. Cancelling frees resources at the next step.
+One thread owns the GPU and all models. Callers tokenize and compile grammars on their own threads first, so that work never
+delays a step. Each step takes one token from every request that is writing, then fills up with prompt tokens, at most
+`shared_batch` of them while anyone is writing, so a long prompt can't stall other players. Priorities decide who gets a
+free slot and whose prompt goes first. Deadlines and cancellation take effect between steps.
+
+Every slot remembers its tokens. A new request takes the longest matching start it can find: a finished conversation's slot,
+a copy from one still running, or a **baked prompt** from disk. Baked prompts are tied to the exact model file and loop count.
+
+**Constrained decoding** uses `llguidance`. Tokens the format dictates are added without sampling and processed together with
+the next step.
+
+The engine thread also has to be the one that opens and closes the GPU: NVIDIA's driver can deadlock if a device is closed
+while a thread that used it is still exiting.
 
 ## Network
 
-- WebSocket for sessions and token streaming; HTTP for health, load, unload and prewarm. Unreal
-  supports both natively. The protocol is versioned and documented for any client.
-- LAN: shared token. Cloud: TLS, with players going through the game's own backend. A shipped game
-  client must never contain a server key.
-- A server holds no permanent player data, so instances can be added or stopped freely. Clients can
-  resume by resending their history, and baked prefixes keep that cheap.
+[PROTOCOL.md](PROTOCOL.md) is the reference. WebSocket for games, HTTP for everything simple.
+
+- Without a token the server only listens locally, and turns away requests that come from web pages.
+- TLS is left to a proxy. Game clients should go through the game's own backend and never hold the token.
+- Baked prompts are the only data kept, so instances can be added or stopped freely. Clients resend their history.
 
 ## Kernel test results
 
@@ -186,6 +181,20 @@ LFM3-1.7B Q8_0 on Apollo ran at 114 decode and 5,050 prefill on this GPU. It is 
 a guide, not a benchmark. Next speed work: fewer waits between small kernels in decode, which matter most at 4 bits,
 and larger prefill batches.
 
+## Latency through the full engine
+
+`cargo run --release -p iris-runtime --example latency`: the same size of model, 8-bit, on the RTX 2060. The tokenizer has one
+token per character, so real models need several times fewer tokens for the same text.
+
+| | |
+|---|---|
+| Disk (cached by the OS) to system RAM, then to VRAM | 0.7 s, 0.6 s |
+| First token after a 1,014-token prompt | 428 ms |
+| The same with the first 1,008 tokens baked, first use after loading | 91 ms |
+| The same, already in VRAM | 12 ms |
+| 16 players sharing a character: slowest first token | 228 ms |
+| 16 players: total | 438 tokens/s |
+
 ## Correctness
 
 - The CPU backend matches Hugging Face `transformers` on a tiny random model to 3 parts in a million
@@ -221,10 +230,10 @@ the fastest choice per GPU and driver.
 ## Build order
 
 1. **Kernel test:** done, except for a run on real AMD hardware.
-2. **Dense path:** done, except for the converter tool and a check against a real model.
-3. **First usable server:** batching, lifecycle, baked prefixes, constrained decoding, protocol document.
+2. **Dense path:** done, except for a check against a real model.
+3. **First usable server:** done.
 4. **MoE, then Engram.** Looping already works; early exit and last-loop caching remain.
-5. **Release:** README with the adapter prompt, cloud container, benchmarks.
+5. **Release:** cloud container, benchmarks, AMD testing.
 
 ## Sources
 

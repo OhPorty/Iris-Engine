@@ -1,0 +1,116 @@
+# Iris
+
+An LLM inference server for games, written in Rust. It runs on another machine over your network (or in the
+cloud), so it never competes with your game for VRAM or frame time.
+
+- **Any Vulkan 1.3 GPU.** Fast paths for GPUs with matrix hardware, a fallback for the rest.
+- **Loads on demand.** A model loads when your game opens a feature and unloads when nobody needs it.
+- **Baked prompts.** Process a character's backstory once; every later request skips it, even after a restart.
+- **Structured output.** Replies held to a JSON Schema, a list of choices, a regex or a grammar, unless cut off by a limit.
+- **Many players at once.** Requests share each GPU step, with priorities, deadlines and cancellation.
+
+**Status: early.** Dense and looped transformers work. MoE and Engram tables are designed but not built. It has only
+been tested on an NVIDIA RTX 2060 and an Intel UHD 630, and not yet with a real model's quality measured. See
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Try it
+
+You need Rust, CMake, a C++ compiler and a Vulkan driver. This starts a server with a tiny random model, so there is
+nothing to download. It writes nonsense, but in the right format, which is enough to build a game client against.
+
+```sh
+cargo run --release -p iris-server --example demo serve
+```
+
+```sh
+curl localhost:7878/v1/generate -H 'Content-Type: application/json' -d '{
+  "model": "demo", "prompt": "The guard sees you.",
+  "format": {"choice": ["attack", "greet", "ignore"]}
+}'
+```
+
+[PROTOCOL.md](PROTOCOL.md) describes everything a client can do.
+
+## Add a model
+
+**Iris ships with no model support.** You add the architecture you want with a small Rust adapter, usually under 100
+lines. You can write it yourself, but the quickest way is to give a coding agent this prompt with your model's link:
+
+````text
+Add support for a model to the Iris inference engine.
+
+Model: <Hugging Face link>
+Iris source: <path to this repository>
+
+Read these first, in the Iris repository:
+- ARCHITECTURE.md, the sections "Models" and "Correctness"
+- crates/iris-model/src/lib.rs and blocks.rs: every operation available
+- crates/iris-testkit/src/lib.rs: ExampleDecoder is a complete adapter to copy from
+- tools/make_reference.py: how a reference test is made without downloading weights
+
+Rules:
+- Do not download model weights without asking me. Tell me the name, source and size first. The config, the
+  safetensors index and the reference code are small and enough to write the adapter.
+- Check the model's license and tell me anything that restricts using it in a game.
+- Do not change the Iris repository. Work in a new crate next to it that depends on it by path.
+- Never approximate. If the model needs something Iris lacks, stop and tell me exactly what is missing.
+
+Steps:
+1. Read the model's config.json, tensor names and shapes, and its reference implementation (in Hugging Face
+   transformers or the model's own repository).
+2. List every operation it uses, in order, and match each to an Iris operation. Look closely at: normalization type
+   and position, bias terms, attention scaling, head size, rotary position details (theta, scaling, partial or
+   interleaved rotation), extra norms on queries and keys, embedding or logit scaling, tied embeddings, and layers
+   that differ from the others. Show me this list before writing code.
+3. Create a crate `iris-<model>` with a struct that implements `iris_model::Adapter`. Read every size from the
+   config; do not hard-code them. Return an error for config options you don't support.
+4. Add a main.rs:
+       fn main() {
+           iris_server::main(iris_runtime::Registry::new().with("<architectures[0] from config.json>", MyAdapter))
+       }
+5. Test it without real weights:
+   a. Adapt make_reference.py to build a tiny random version of this architecture with the reference code, and
+      compare. The CPU backend must match within 1e-4, as in `matches_hugging_face` in
+      crates/iris-testkit/tests/dense.rs.
+   b. Run `iris_testkit::conformance` on the plan, in 8-bit and 4-bit.
+   Do not loosen any limit to make a test pass.
+6. Tell me the commands to download, convert and serve the model:
+       cargo run --release -- convert <downloaded folder> models/<name>.iris
+       cargo run --release -- serve
+````
+
+What an adapter can use today: rotary attention with shared key/value heads, RMS norm, linear layers, biases, gated or
+plain feed-forward layers, SiLU, GELU and ReLU, scaling, tied embeddings, and looped blocks. Matrix input widths must be
+multiples of 32 and head sizes multiples of 8. Not available yet: MoE, Engram tables, linear attention, sliding windows,
+convolutions, and vision or audio input.
+
+## Run a server
+
+```sh
+export IRIS_TOKEN=$(openssl rand -hex 32)
+cargo run --release -- serve config.json
+```
+
+```json
+{
+  "listen": "0.0.0.0:7878",
+  "engine": { "models": "models", "cache": "cache", "seqs": 16, "ctx": 4096, "hot_idle": 60 }
+}
+```
+
+Every setting is optional. `seqs` is how many requests run at once, and `seqs` × `ctx` sets how much VRAM conversations
+take. All settings are documented in [`Config`](crates/iris-runtime/src/engine.rs).
+
+Iris won't listen beyond your own machine without a token. It doesn't encrypt traffic itself, so on the internet put it
+behind a TLS proxy. **Never ship the token inside your game:** players' machines should talk to your game server, and
+your game server to Iris.
+
+## Develop
+
+`cargo test --release` needs a GPU but no downloads. `IRIS_GPU=0` picks one; `cargo run --release -p iris-server --example
+demo gpus` lists them. For speed, see the `bench` example in `iris-testkit` and `latency` in `iris-runtime`.
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer. Use it for anything, including commercial and
+closed-source games. Models have their own licenses.

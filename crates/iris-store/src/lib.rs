@@ -6,6 +6,8 @@
 //! Matrices are quantized in groups of 32 values, each with one f16 scale. Rows are stored in
 //! panels of 16: within a panel, group 0 of all 16 rows comes first, then group 1, and so on. Rows
 //! are padded with zeros to a multiple of 64. All integers come first, then all scales.
+//!
+//! A file can also carry small named attachments such as the tokenizer, so it is all a server needs.
 mod safetensors;
 
 pub use safetensors::SafeTensors;
@@ -63,6 +65,15 @@ struct Header {
     /// The model's original config, so a file describes itself.
     config: serde_json::Value,
     tensors: Vec<Entry>,
+    #[serde(default)]
+    attachments: Vec<Attachment>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Attachment {
+    name: String,
+    offset: u64,
+    bytes: u64,
 }
 
 /// Position of a matrix element in panel order.
@@ -140,6 +151,7 @@ impl Writer {
         path: &Path,
         config: serde_json::Value,
         tensors: &[(String, Format, usize, usize)],
+        attachments: &[(&str, &[u8])],
     ) -> Result<Writer> {
         let mut entries = vec![];
         let mut offset = 0u64;
@@ -148,7 +160,12 @@ impl Writer {
             entries.push(Entry { name: name.clone(), format: *format, rows: *rows, cols: *cols, offset, bytes });
             offset = (offset + bytes).next_multiple_of(ALIGN);
         }
-        let header = Header { config, tensors: entries };
+        let mut listed = vec![];
+        for (name, data) in attachments {
+            listed.push(Attachment { name: name.to_string(), offset, bytes: data.len() as u64 });
+            offset = (offset + data.len() as u64).next_multiple_of(ALIGN);
+        }
+        let header = Header { config, tensors: entries, attachments: listed };
         let json = serde_json::to_vec(&header)?;
         let mut file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
         file.write_all(MAGIC)?;
@@ -157,6 +174,9 @@ impl Writer {
         file.write_all(&json)?;
         let data_start = (16 + json.len() as u64).next_multiple_of(ALIGN);
         file.set_len(data_start + offset)?;
+        for (a, (_, data)) in header.attachments.iter().zip(attachments) {
+            file.write_all_at(data, data_start + a.offset)?;
+        }
         Ok(Writer { file, header, data_start, next: 0 })
     }
 
@@ -187,6 +207,9 @@ pub struct Store {
     header: Header,
     index: HashMap<String, usize>,
     data_start: u64,
+    /// The whole data section, once [`Store::warm`] has read it.
+    memory: Option<Vec<u8>>,
+    fingerprint: String,
 }
 
 impl Store {
@@ -214,12 +237,56 @@ impl Store {
                 && e.format.total_bytes(e.rows, e.cols) as u64 == e.bytes;
             ensure!(sane && fits(size.saturating_sub(data_start)), "tensor {} is damaged or truncated", e.name);
         }
+        for a in &header.attachments {
+            let end = a.offset.checked_add(a.bytes);
+            ensure!(end.is_some_and(|e| e <= size.saturating_sub(data_start)), "attachment {} is damaged", a.name);
+        }
+        // Identifies this file well enough to notice when it has been replaced.
+        let modified = file.metadata()?.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let fingerprint = format!("{size}-{}", modified.as_nanos());
         let index = header.tensors.iter().enumerate().map(|(i, e)| (e.name.clone(), i)).collect();
-        Ok(Store { file, header, index, data_start })
+        Ok(Store { file, header, index, data_start, memory: None, fingerprint })
     }
 
     pub fn config(&self) -> &serde_json::Value {
         &self.header.config
+    }
+
+    /// Changes whenever the file does.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// Bytes of weights and attachments.
+    pub fn size(&self) -> u64 {
+        let end = |o: u64, b: u64| o + b;
+        let t = self.header.tensors.iter().map(|e| end(e.offset, e.bytes));
+        t.chain(self.header.attachments.iter().map(|a| end(a.offset, a.bytes))).max().unwrap_or(0)
+    }
+
+    /// Reads everything into memory, so later reads don't touch the disk.
+    pub fn warm(&mut self) -> Result<()> {
+        if self.memory.is_none() {
+            let mut data = vec![0; self.size() as usize];
+            self.file.read_exact_at(&mut data, self.data_start)?;
+            self.memory = Some(data);
+        }
+        Ok(())
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        match &self.memory {
+            Some(m) => out.copy_from_slice(&m[offset as usize..][..out.len()]),
+            None => self.file.read_exact_at(out, self.data_start + offset)?,
+        }
+        Ok(())
+    }
+
+    pub fn attachment(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let Some(a) = self.header.attachments.iter().find(|a| a.name == name) else { return Ok(None) };
+        let mut v = vec![0; a.bytes as usize];
+        self.read_at(a.offset, &mut v)?;
+        Ok(Some(v))
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -234,7 +301,7 @@ impl Store {
     /// Reads part of a tensor's bytes into `out`.
     pub fn read_into(&self, e: &Entry, at: u64, out: &mut [u8]) -> Result<()> {
         ensure!(at + out.len() as u64 <= e.bytes, "read past the end of {}", e.name);
-        Ok(self.file.read_exact_at(out, self.data_start + e.offset + at)?)
+        self.read_at(e.offset + at, out)
     }
 
     pub fn read(&self, e: &Entry) -> Result<Vec<u8>> {
@@ -263,12 +330,20 @@ mod tests {
     #[test]
     fn damaged_files_are_rejected() {
         let path = std::env::temp_dir().join(format!("iris-damaged-{}.iris", std::process::id()));
-        let mut w = Writer::create(&path, serde_json::json!({}), &[("a".into(), Format::F32, 1, 64)]).unwrap();
+        let mut w =
+            Writer::create(&path, serde_json::json!({}), &[("a".into(), Format::F32, 1, 64)], &[("note", b"hello")])
+                .unwrap();
         w.write(&[0; 256]).unwrap();
         w.finish().unwrap();
-        assert!(Store::open(&path).is_ok());
+        let mut s = Store::open(&path).unwrap();
+        for _ in 0..2 {
+            assert_eq!(s.attachment("note").unwrap().unwrap(), b"hello");
+            assert!(s.attachment("other").unwrap().is_none());
+            assert_eq!(s.read(s.get("a").unwrap()).unwrap(), [0; 256]);
+            s.warm().unwrap();
+        }
         let full = std::fs::read(&path).unwrap();
-        for cut in [0, 10, 20, full.len() - 1000 - 4096 + 256] {
+        for cut in [0, 10, 20, 4096 + 100, 8192 + 2] {
             std::fs::write(&path, &full[..cut]).unwrap();
             assert!(Store::open(&path).is_err(), "accepted a file cut to {cut} bytes");
         }
