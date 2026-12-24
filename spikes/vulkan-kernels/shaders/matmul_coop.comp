@@ -1,0 +1,61 @@
+#version 460
+// Y = W X for many tokens, using cooperative matrices (tensor cores / XMX / AMD matrix units).
+// Each workgroup computes R x T tiles so that every weight and input tile loaded is reused.
+#pragma use_vulkan_memory_model
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint T = 4; // 16-token tiles per workgroup
+layout(constant_id = 1) const uint R = 4; // 16-row tiles per workgroup
+layout(push_constant) uniform P { uint K, M, N; };
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer S { float16_t s[]; };
+layout(binding = 2) readonly buffer X { float16_t x[]; };
+layout(binding = 3) writeonly buffer Y { float16_t y[]; };
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+shared float16_t tile[256 * R];
+
+void main() {
+    uint id = gl_LocalInvocationIndex;
+    uint row0 = gl_WorkGroupID.x * 16 * R, tok0 = gl_WorkGroupID.y * 16 * T;
+    ACC acc[R * T];
+    [[unroll]] for (uint i = 0; i < R * T; i++) acc[i] = ACC(0.0);
+    for (uint k = 0; k < K; k += 16) {
+        [[unroll]] for (uint a = 0; a < R; a++) {
+            uint r = id / 2, row = row0 + a * 16 + r, base = a * 256 + r * 16;
+            float sc = float(s[row * (K / 32) + k / 32]);
+#if BITS == 8
+            [[unroll]] for (uint q = 0; q < 2; q++) {
+                uint c = (id % 2) * 2 + q;
+                vec4 v = vec4(unpack8(int(w[(row * K + k) / 4 + c]))) * sc;
+                [[unroll]] for (uint i = 0; i < 4; i++) tile[base + c * 4 + i] = float16_t(v[i]);
+            }
+#else
+            uint c = id % 2;
+            int v = int(w[(row * K + k) / 8 + c]);
+            [[unroll]] for (uint i = 0; i < 8; i++)
+                tile[base + c * 8 + i] = float16_t(float((v << (28 - 4 * i)) >> 28) * sc);
+#endif
+        }
+        barrier();
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[T];
+        [[unroll]] for (uint t = 0; t < T; t++)
+            coopMatLoad(b[t], x, (tok0 + t * 16) * K + k, K, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopMatLoad(a, tile, r * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint t = 0; t < T; t++) acc[r * T + t] = coopMatMulAdd(a, b[t], acc[r * T + t]);
+        }
+        barrier();
+    }
+    [[unroll]] for (uint r = 0; r < R; r++)
+        [[unroll]] for (uint t = 0; t < T; t++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o =
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc[r * T + t]);
+            coopMatStore(o, y, (tok0 + t * 16) * M + row0 + r * 16, M, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+}

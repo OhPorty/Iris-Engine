@@ -1,0 +1,35 @@
+#version 460
+// Y = W X for many tokens on any GPU with 16-bit float support.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint K, M, N; };
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer S { float16_t s[]; };
+layout(binding = 2) readonly buffer X { f16vec4 x[]; };
+layout(binding = 3) writeonly buffer Y { float16_t y[]; };
+
+shared f16vec4 tile[64]; // 16 rows x 4 vec4
+
+void main() {
+    uint id = gl_LocalInvocationIndex;
+    uint row0 = gl_WorkGroupID.x * 16, tok = gl_WorkGroupID.y * 16 + id % 16, r0 = (id / 16) * 4;
+    vec4 acc = vec4(0);
+    for (uint k = 0; k < K; k += 16) {
+        uint r = id / 4, c = id % 4;
+        float sc = float(s[(row0 + r) * (K / 32) + k / 32]);
+#if BITS == 8
+        tile[id] = f16vec4(vec4(unpack8(int(w[((row0 + r) * K + k) / 4 + c]))) * sc);
+#else
+        int v = int(w[((row0 + r) * K + k) / 8 + c / 2]) >> ((c % 2) * 16);
+        tile[id] = f16vec4(vec4((ivec4(v) << ivec4(28, 24, 20, 16)) >> 28) * sc);
+#endif
+        barrier();
+        for (uint j = 0; j < 4; j++) {
+            f16vec4 xv = x[(tok * K + k) / 4 + j];
+            for (uint q = 0; q < 4; q++) acc[q] += float(dot(tile[(r0 + q) * 4 + j], xv));
+        }
+        barrier();
+    }
+    for (uint q = 0; q < 4; q++) y[tok * M + row0 + r0 + q] = float16_t(acc[q]);
+}

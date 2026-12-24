@@ -1,0 +1,13 @@
+#version 460
+// Ceiling test: reads all of W with 16-byte loads and does almost nothing else.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uint K, M, N; };
+layout(binding = 0) readonly buffer W { uvec4 w[]; };
+layout(binding = 3) writeonly buffer Y { uint y[]; };
+void main() {
+    uint n = K * 16 * BITS / 8 / 16 / 128; // vec4s per invocation for 16 rows
+    uint b = (gl_WorkGroupID.x * 128 + gl_LocalInvocationIndex) * n;
+    uvec4 a = uvec4(0);
+    for (uint i = 0; i < n; i++) a ^= w[b + i];
+    if ((a.x ^ a.y ^ a.z ^ a.w) == 0x12345678) y[gl_WorkGroupID.x] = a.x;
+}

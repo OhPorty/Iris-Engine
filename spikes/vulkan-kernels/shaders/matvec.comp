@@ -1,0 +1,52 @@
+#version 460
+// y = W x for one token. W is quantized: BITS-wide ints, one f16 scale per 32 weights.
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uint K, M, N; };
+layout(binding = 0) readonly buffer W { uvec4 w[]; }; // 16-byte loads matter for bandwidth
+layout(binding = 1) readonly buffer S { float16_t s[]; };
+layout(binding = 2) readonly buffer X { uvec4 x[]; }; // 8 packed f16 each
+layout(binding = 3) writeonly buffer Y { float16_t y[]; };
+
+layout(constant_id = 0) const uint PARTS = 8; // invocations per row
+layout(constant_id = 1) const uint ROWS = 16; // PARTS * ROWS must be 128
+shared float part[128];
+
+vec4 lo(uvec4 v) { return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)); }
+vec4 hi(uvec4 v) { return vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w)); }
+
+void main() {
+    uint id = gl_LocalInvocationIndex;
+    uint row = gl_WorkGroupID.x * ROWS + id / PARTS;
+    float acc = 0;
+    // Interleaved, so neighbouring invocations read neighbouring memory.
+    for (uint g = id % PARTS; g < K / 32; g += PARTS) {
+        float a = 0;
+        uint gi = row * (K / 32) + g;
+#if BITS == 8
+        [[unroll]] for (uint j = 0; j < 2; j++) {
+            uvec4 v = w[gi * 2 + j], p = x[g * 4 + j * 2], q = x[g * 4 + j * 2 + 1];
+            a += dot(vec4(unpack8(int(v.x))), lo(p)) + dot(vec4(unpack8(int(v.y))), hi(p));
+            a += dot(vec4(unpack8(int(v.z))), lo(q)) + dot(vec4(unpack8(int(v.w))), hi(q));
+        }
+#else
+        uvec4 v = w[gi];
+        [[unroll]] for (uint j = 0; j < 4; j++) {
+            uvec4 p = x[g * 4 + j];
+            ivec4 n = ivec4(v[j]);
+            a += dot(vec4((n << ivec4(28, 24, 20, 16)) >> 28), lo(p));
+            a += dot(vec4((n << ivec4(12, 8, 4, 0)) >> 28), hi(p));
+        }
+#endif
+        acc += a * float(s[gi]);
+    }
+    part[id] = acc;
+    barrier();
+    if (id % PARTS == 0) {
+        float t = 0;
+        [[unroll]] for (uint i = 0; i < PARTS; i++) t += part[id + i];
+        y[row] = float16_t(t);
+    }
+}
