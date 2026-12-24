@@ -2,11 +2,10 @@
 // Y = W X for many tokens, using cooperative matrices (tensor cores / XMX / AMD matrix units).
 // Each workgroup computes R x T tiles so that every weight and input tile loaded is reused.
 #pragma use_vulkan_memory_model
-#extension GL_EXT_shader_explicit_arithmetic_types : require
-#extension GL_EXT_shader_16bit_storage : require
-#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
+#include "common.glsl"
 layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint T = 4; // 16-token tiles per workgroup
 layout(constant_id = 1) const uint R = 4; // 16-row tiles per workgroup
@@ -27,18 +26,20 @@ void main() {
     for (uint k = 0; k < K; k += 16) {
         [[unroll]] for (uint a = 0; a < R; a++) {
             uint r = id / 2, row = row0 + a * 16 + r, base = a * 256 + r * 16;
-            float sc = float(s[row * (K / 32) + k / 32]);
+            float sc = float(s[GROUP(row, k / 32)]);
 #if BITS == 8
             [[unroll]] for (uint q = 0; q < 2; q++) {
                 uint c = (id % 2) * 2 + q;
-                vec4 v = vec4(unpack8(int(w[(row * K + k) / 4 + c]))) * sc;
+                vec4 v = vec4(unpack8(int(w[GROUP(row, k / 32) * 8 + k % 32 / 4 + c]))) * sc;
                 [[unroll]] for (uint i = 0; i < 4; i++) tile[base + c * 4 + i] = float16_t(v[i]);
             }
 #else
             uint c = id % 2;
-            int v = int(w[(row * K + k) / 8 + c]);
-            [[unroll]] for (uint i = 0; i < 8; i++)
-                tile[base + c * 8 + i] = float16_t(float((v << (28 - 4 * i)) >> 28) * sc);
+            uint v = w[GROUP(row, k / 32) * 4 + k % 32 / 8 + c];
+            [[unroll]] for (uint h = 0; h < 2; h++) {
+                vec4 q = vec4(unpack8(int(half4(v, h)))) * sc;
+                [[unroll]] for (uint i = 0; i < 4; i++) tile[base + c * 8 + h * 4 + i] = float16_t(q[i]);
+            }
 #endif
         }
         barrier();

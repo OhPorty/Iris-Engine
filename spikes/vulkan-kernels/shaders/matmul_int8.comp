@@ -1,0 +1,87 @@
+#version 460
+// Y = W X with 8-bit integer cooperative matrices. X is quantized to int8 with one scale per
+// 32 values, like W, so each 32-wide group is an exact integer product scaled once.
+#pragma use_vulkan_memory_model
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint T = 4;   // 16-token tiles per workgroup
+layout(constant_id = 1) const uint R = 4;   // 16-row tiles per workgroup
+layout(constant_id = 2) const uint KT = 32; // tile depth: 32 on NVIDIA, 16 on AMD
+layout(push_constant) uniform P { uint K, M, N; };
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer S { float16_t s[]; };
+layout(binding = 2) readonly buffer X { uint x[]; };
+layout(binding = 3) writeonly buffer Y { float16_t y[]; };
+layout(binding = 4) readonly buffer XS { float16_t xs[]; };
+
+#define F32 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define F16 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define I32 coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<int8_t, gl_ScopeSubgroup, 16, KT, gl_MatrixUseA>
+#define MB coopmat<int8_t, gl_ScopeSubgroup, KT, 16, gl_MatrixUseB>
+
+shared float16_t scale[256 * (R + T)];
+#if BITS == 4
+shared uint wt[128 * R];
+#endif
+
+void main() {
+    uint id = gl_LocalInvocationIndex;
+    uint row0 = gl_WorkGroupID.x * 16 * R, tok0 = gl_WorkGroupID.y * 16 * T;
+    uint i = id / 2, j0 = (id % 2) * 8;
+    F32 acc[R * T];
+    [[unroll]] for (uint q = 0; q < R * T; q++) acc[q] = F32(0.0);
+    for (uint g = 0; g < K / 32; g++) {
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            uint row = row0 + r * 16 + i;
+            float16_t v = s[GROUP(row, g)];
+            [[unroll]] for (uint j = 0; j < 8; j++) scale[r * 256 + i * 16 + j0 + j] = v;
+#if BITS == 4
+            [[unroll]] for (uint c = 0; c < 2; c++) {
+                uint col = (id % 2) * 2 + c, v4 = w[GROUP(row, g) * 4 + col];
+                wt[r * 128 + i * 8 + col * 2] = half4(v4, 0);
+                wt[r * 128 + i * 8 + col * 2 + 1] = half4(v4, 1);
+            }
+#endif
+        }
+        [[unroll]] for (uint t = 0; t < T; t++) {
+            float16_t v = xs[GROUP(tok0 + t * 16 + i, g)];
+            [[unroll]] for (uint j = 0; j < 8; j++) scale[(R + t) * 256 + i * 16 + j0 + j] = v;
+        }
+        barrier();
+        F16 sx[T];
+        MB b[T * (32 / KT)];
+        [[unroll]] for (uint t = 0; t < T; t++) {
+            coopMatLoad(sx[t], scale, (R + t) * 256, 16, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint d = 0; d < 32 / KT; d++)
+                coopMatLoad(b[t * (32 / KT) + d], x, GROUP(tok0 + t * 16, g) * 8 + d * KT / 4, 8,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            F16 sw;
+            coopMatLoad(sw, scale, r * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+            MA a[32 / KT];
+            [[unroll]] for (uint d = 0; d < 32 / KT; d++)
+#if BITS == 8
+                coopMatLoad(a[d], w, GROUP(row0 + r * 16, g) * 8 + d * KT / 4, 8,
+                            gl_CooperativeMatrixLayoutRowMajor);
+#else
+                coopMatLoad(a[d], wt, r * 128 + d * KT / 4, 8, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            [[unroll]] for (uint t = 0; t < T; t++) {
+                I32 c = I32(0);
+                [[unroll]] for (uint d = 0; d < 32 / KT; d++)
+                    c = coopMatMulAdd(a[d], b[t * (32 / KT) + d], c);
+                acc[r * T + t] += F32(c) * F32(sw) * F32(sx[t]);
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint r = 0; r < R; r++)
+        [[unroll]] for (uint t = 0; t < T; t++)
+            coopMatStore(F16(acc[r * T + t]), y, (tok0 + t * 16) * M + row0 + r * 16, M,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+}

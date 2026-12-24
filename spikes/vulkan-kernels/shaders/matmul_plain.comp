@@ -1,7 +1,7 @@
 #version 460
 // Y = W X for many tokens on any GPU with 16-bit float support.
-#extension GL_EXT_shader_explicit_arithmetic_types : require
-#extension GL_EXT_shader_16bit_storage : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
 layout(local_size_x = 64) in;
 layout(push_constant) uniform P { uint K, M, N; };
 layout(binding = 0) readonly buffer W { uint w[]; };
@@ -17,12 +17,12 @@ void main() {
     vec4 acc = vec4(0);
     for (uint k = 0; k < K; k += 16) {
         uint r = id / 4, c = id % 4;
-        float sc = float(s[(row0 + r) * (K / 32) + k / 32]);
+        float sc = float(s[GROUP(row0 + r, k / 32)]);
 #if BITS == 8
-        tile[id] = f16vec4(vec4(unpack8(int(w[((row0 + r) * K + k) / 4 + c]))) * sc);
+        tile[id] = f16vec4(vec4(unpack8(int(w[GROUP(row0 + r, k / 32) * 8 + k % 32 / 4 + c]))) * sc);
 #else
-        int v = int(w[((row0 + r) * K + k) / 8 + c / 2]) >> ((c % 2) * 16);
-        tile[id] = f16vec4(vec4((ivec4(v) << ivec4(28, 24, 20, 16)) >> 28) * sc);
+        uint v = w[GROUP(row0 + r, k / 32) * 4 + k % 32 / 8 + c / 2];
+        tile[id] = f16vec4(vec4(unpack8(int(half4(v, c % 2)))) * sc);
 #endif
         barrier();
         for (uint j = 0; j < 4; j++) {

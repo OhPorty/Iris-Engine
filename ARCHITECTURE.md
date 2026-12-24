@@ -140,32 +140,55 @@ Cold (disk) -> Warm (system RAM) -> Hot (VRAM)
 RTX 2060 (6 GB, laptop), generated data, every result checked against a CPU calculation.
 `tokens` is how many tokens are processed at once.
 
-| Kernel | Bits | Tokens | Result |
+| Kernel | Used for | 8-bit weights | 4-bit weights |
 |---|---|---|---|
-| Memory read ceiling | 8 | - | 320 GB/s |
-| Single-token (`matvec` 8x16) | 8 | 1 | 317 GB/s |
-| Single-token (`matvec` 8x16) | 4 | 1 | 210 GB/s |
-| Cooperative matrix (4x4) | 8 | 64 / 256 | 5.2 / 5.5 TFLOP/s |
-| Cooperative matrix (4x4) | 4 | 64 / 256 | 5.1 / 5.4 TFLOP/s |
-| Plain fallback | 8 and 4 | 16-256 | 0.66-0.67 TFLOP/s |
+| `matvec`, 1 token | Decode | 320 GB/s | 309 GB/s |
+| Memory read ceiling | - | 321 GB/s | 313 GB/s |
+| `matmul_int8`, 256 tokens | Prefill, matrix hardware | 13.8 TFLOP/s | 15.1 TFLOP/s |
+| `matmul_int8`, 16 tokens | Batched decode | 7.5 TFLOP/s | 8.3 TFLOP/s |
+| `matmul_dot`, 16-256 tokens | No matrix hardware | 3.7-4.0 TFLOP/s | 3.8-4.1 TFLOP/s |
 
-Reference: LFM3-1.7B Q8_0 on the same GPU, using Apollo's CUDA engine, ran at 114 tokens/s decode and
-about 5,050 tokens/s prefill. These are whole-model figures and ours are single kernels, so they only
-compare roughly:
+Reference: LFM3-1.7B Q8_0 on the same GPU, using Apollo's CUDA engine, ran at 114 tokens/s decode
+(weights read at about 210 GB/s) and about 5,050 tokens/s prefill (up to about 17 TFLOP/s). Those are
+whole-model figures and ours are single kernels, so they only compare roughly.
 
-- **Decode:** 114 tokens/s means reading weights at about 210 GB/s. Our 8-bit kernel leaves room to
-  match it once attention, normalization and sampling are added.
-- **Prefill:** 5,050 tokens/s implies up to 17 TFLOP/s, roughly three times our best. This is the biggest
-  known gap. INT8 cooperative matrices, which this GPU supports, are the next thing to try.
+`matmul_int8` and `matmul_dot` also quantize the layer input to 8 bits, one scale per 32 values. The test
+does that on the CPU and leaves it out of the timings. Its effect on model quality is unmeasured, so the
+FP16 kernel `matmul_coop` (8.4-9.3 TFLOP/s) stays as the option that avoids it.
 
-Lessons for `iris-gpu`: use 16-byte loads; have neighbouring invocations read neighbouring memory; reuse
-each loaded tile across several rows and tokens; tune block sizes per GPU, since 4x8 blocks were ten
-times slower than 4x4 here. The fallback also needs work before it is good enough for long prompts. The
-kernels also ran correctly on Intel UHD 630, which has no cooperative matrix support. AMD is untested.
+Lessons for `iris-gpu` and `.iris`:
+
+- **Store weights in panels of 16 rows**, with each 32-value group of all 16 rows side by side. Tile loads
+  become one contiguous block. This alone doubled matrix throughput, so `.iris` uses this layout.
+- Use 16-byte loads, and have neighbouring invocations read neighbouring memory.
+- Reuse each loaded tile across several rows and tokens, but tune the block size per GPU: 4x4 tiles was
+  best here and 4x8 was ten times slower.
+
+## GPU support
+
+| GPU | Path | Status |
+|---|---|---|
+| NVIDIA with cooperative matrix | `matmul_int8`, 16x16x32 tiles | Tested (RTX 2060) |
+| AMD RDNA3 and newer | `matmul_int8`, 16x16x16 tiles | Written from the driver source, **not run** |
+| AMD RDNA1, RDNA2 | `matmul_dot` | Not run on AMD |
+| Intel UHD 630 | `matmul_dot` or `matmul_plain` | Tested; correct, but a slow GPU |
+
+AMD rules, from the RADV driver source [4] unless noted:
+
+- Cooperative matrices are offered on RDNA3 and newer only, always 16x16x16, for INT8 and FP16.
+- Compute shaders default to 64-wide subgroups. Matrix shaders must request 32 explicitly.
+- AMD's Windows driver reportedly lists the extension on RDNA2 and older, which lack the hardware, and
+  this has caused crashes [5]. On AMD, Iris also requires
+  `integerDotProduct4x8BitPackedMixedSignednessAccelerated`, which RADV sets only on RDNA3 and newer.
+- AMD advises workgroup sizes that are multiples of 64 [6]. `matmul_int8` uses 32, so try larger groups
+  once there is an AMD GPU to measure on.
+
+Drivers can claim features they run slowly, so Iris will time the candidate kernels on first start and cache
+the fastest choice per GPU and driver.
 
 ## Build order
 
-1. **Prefill kernel:** close the gap above; speed up the fallback.
+1. **Kernel test:** done, except for a run on real AMD hardware.
 2. **Dense path:** `iris-gpu`, `iris-cpu`, `.iris`, plan compiler, test kit.
 3. **First usable server:** batching, lifecycle, baked prefixes, constrained decoding, protocol document.
 4. **Looping, then MoE, then Engram.** The state and plan designs already allow for them.
@@ -176,3 +199,6 @@ kernels also ran correctly on Intel UHD 630, which has no cooperative matrix sup
 1. Placing LLM Lookup Tables by Per-Layer Prefetch Deadlines, https://arxiv.org/abs/2611.13413
 2. Ouro: Looped Language Models, https://arxiv.org/abs/2510.25741
 3. Qwen4-35B-A3B, https://huggingface.co/Qwen/Qwen4-35B-A3B
+4. RADV, Mesa's AMD Vulkan driver, https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/amd/vulkan/radv_physical_device.c
+5. Lichii pull request 657 (community report), https://github.com/zortos293/Lichii/pull/657
+6. AMD RDNA Performance Guide, https://gpuopen.com/learn/rdna-performance-guide/

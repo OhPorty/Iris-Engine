@@ -1,0 +1,55 @@
+#version 460
+// Y = W X using 4x8-bit integer dot products, for GPUs without matrix hardware.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint K, M, N; };
+layout(binding = 0) readonly buffer W { uvec4 w[]; };
+layout(binding = 1) readonly buffer S { float16_t s[]; };
+layout(binding = 2) readonly buffer X { uvec4 x[]; };
+layout(binding = 3) writeonly buffer Y { float16_t y[]; };
+layout(binding = 4) readonly buffer XS { float16_t xs[]; };
+
+shared uvec4 wt[32], xt[32]; // 16 rows / tokens x 32 bytes
+shared float ws[16], ts[16];
+
+int dot16(uvec4 a, uvec4 b) {
+    return dotPacked4x8EXT(int(a.x), int(b.x)) + dotPacked4x8EXT(int(a.y), int(b.y)) +
+           dotPacked4x8EXT(int(a.z), int(b.z)) + dotPacked4x8EXT(int(a.w), int(b.w));
+}
+
+void main() {
+    uint id = gl_LocalInvocationIndex, i = id / 2 % 16, h = id % 2;
+    uint row0 = gl_WorkGroupID.x * 16, tok0 = gl_WorkGroupID.y * 16;
+    uint t = id % 16, r0 = (id / 16) * 4;
+    vec4 acc = vec4(0);
+    for (uint g = 0; g < K / 32; g++) {
+        if (id < 32) {
+            uint wi = GROUP(row0 + i, g);
+#if BITS == 8
+            wt[id] = w[wi * 2 + h];
+#else
+            uvec4 v = w[wi];
+            uvec2 p = h == 0 ? v.xy : v.zw;
+            wt[id] = uvec4(half4(p.x, 0), half4(p.x, 1), half4(p.y, 0), half4(p.y, 1));
+#endif
+            xt[id] = x[GROUP(tok0 + i, g) * 2 + h];
+        } else if (id < 48) {
+            ws[id - 32] = float(s[GROUP(row0 + id - 32, g)]);
+        } else {
+            ts[id - 48] = float(xs[GROUP(tok0 + id - 48, g)]);
+        }
+        barrier();
+        uvec4 x0 = xt[t * 2], x1 = xt[t * 2 + 1];
+        ivec4 c;
+        vec4 sc;
+        [[unroll]] for (uint q = 0; q < 4; q++) {
+            c[q] = dot16(wt[(r0 + q) * 2], x0) + dot16(wt[(r0 + q) * 2 + 1], x1);
+            sc[q] = ws[r0 + q];
+        }
+        acc += vec4(c) * sc * ts[t];
+        barrier();
+    }
+    [[unroll]] for (uint q = 0; q < 4; q++) y[(tok0 + t) * M + row0 + r0 + q] = float16_t(acc[q]);
+}

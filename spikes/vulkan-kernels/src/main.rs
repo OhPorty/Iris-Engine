@@ -13,6 +13,8 @@ struct Gpu {
     pool: vk::CommandPool,
     period_ns: f64,
     coop: bool,
+    /// Tile depth of the signed INT8 cooperative matrix, if the GPU has one: 32 on NVIDIA, 16 on AMD.
+    int8_depth: Option<u32>,
     _entry: ash::Entry,
 }
 struct Buf {
@@ -35,14 +37,37 @@ impl Gpu {
             // The coop shader is written for 16x16x16 f16*f16+f32 at subgroup size 32.
             let ext = inst.enumerate_device_extension_properties(pd).unwrap();
             let has = ext.iter().any(|e| e.extension_name_as_c_str() == Ok(khr::cooperative_matrix::NAME));
-            let coop = has && {
-                let f = khr::cooperative_matrix::Instance::new(&entry, &inst);
-                let (h, l) = (vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32);
-                f.get_physical_device_cooperative_matrix_properties(pd).unwrap().iter().any(|c| {
-                    (c.m_size, c.n_size, c.k_size) == (16, 16, 16)
-                        && (c.a_type, c.b_type, c.c_type, c.result_type) == (h, h, l, l)
+            // AMD's Windows driver reportedly lists the extension on cards without matrix hardware
+            // (RDNA2 and older). RADV reports this dot-product flag only on RDNA3+, so require it on AMD.
+            let mut dot = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
+            inst.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut dot));
+            const AMD: u32 = 0x1002;
+            let real = props.vendor_id != AMD
+                || dot.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated == vk::TRUE;
+            println!(
+                "matrix hardware: {}, accelerated INT8 dot: {}",
+                has && real,
+                dot.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE
+            );
+            let cm = khr::cooperative_matrix::Instance::new(&entry, &inst);
+            let shapes = if has && real {
+                cm.get_physical_device_cooperative_matrix_properties(pd)
+                    .unwrap()
+            } else {
+                vec![]
+            };
+            type C = vk::ComponentTypeKHR;
+            let find = |a: C, r: C, depths: &[u32]| {
+                depths.iter().copied().find(|&k| {
+                    shapes.iter().any(|c| {
+                        (c.m_size, c.n_size, c.k_size) == (16, 16, k)
+                            && (c.a_type, c.b_type, c.c_type, c.result_type) == (a, a, r, r)
+                            && c.scope == vk::ScopeKHR::SUBGROUP
+                    })
                 })
             };
+            let coop = find(C::FLOAT16, C::FLOAT32, &[16]).is_some();
+            let int8_depth = find(C::SINT8, C::SINT32, &[32, 16]);
             let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
                 .shader_float16(true)
@@ -51,6 +76,7 @@ impl Gpu {
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
                 .subgroup_size_control(true)
                 .compute_full_subgroups(true)
+                .shader_integer_dot_product(true)
                 .maintenance4(true);
             let mut fc = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
             let f10 = vk::PhysicalDeviceFeatures::default().shader_int16(true);
@@ -62,14 +88,14 @@ impl Gpu {
                 .push_next(&mut f11)
                 .push_next(&mut f12)
                 .push_next(&mut f13);
-            if coop {
+            if coop || int8_depth.is_some() {
                 ci = ci.enabled_extension_names(&names).push_next(&mut fc);
             }
             let dev = inst.create_device(pd, &ci, None).unwrap();
             let queue = dev.get_device_queue(0, 0);
             let pool = dev.create_command_pool(&vk::CommandPoolCreateInfo::default(), None).unwrap();
             let period_ns = props.limits.timestamp_period as f64;
-            Gpu { inst, pd, dev, queue, pool, period_ns, coop, _entry: entry }
+            Gpu { inst, pd, dev, queue, pool, period_ns, coop, int8_depth, _entry: entry }
         }
     }
 
@@ -162,12 +188,12 @@ impl Gpu {
     }
 
     /// Runs one kernel repeatedly and returns the median seconds per dispatch.
-    unsafe fn run(&self, spv: &[u8], tiles: [u32; 2], bufs: [&Buf; 4], push: [u32; 3], groups: [u32; 2]) -> f64 {
+    unsafe fn run(&self, spv: &[u8], tiles: [u32; 3], full32: bool, bufs: [&Buf; 5], push: [u32; 3], groups: [u32; 2]) -> f64 {
         unsafe {
             let d = &self.dev;
             let code = ash::util::read_spv(&mut std::io::Cursor::new(spv)).unwrap();
             let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).unwrap();
-            let binds: Vec<_> = (0..4)
+            let binds: Vec<_> = (0..5)
                 .map(|i| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(i)
@@ -189,15 +215,23 @@ impl Gpu {
             let entries = [
                 vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 },
                 vk::SpecializationMapEntry { constant_id: 1, offset: 4, size: 4 },
+                vk::SpecializationMapEntry { constant_id: 2, offset: 8, size: 4 },
             ];
             let spec = vk::SpecializationInfo::default()
                 .map_entries(&entries)
                 .data(bytemuck::cast_slice(&tiles));
-            let stage = vk::PipelineShaderStageCreateInfo::default()
+            // Matrix shaders assume 32-wide subgroups. AMD defaults to 64, so this must be explicit.
+            let mut sg = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main")
                 .specialization_info(&spec);
+            if full32 {
+                stage = stage
+                    .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
+                    .push_next(&mut sg);
+            }
             let pipe = d
                 .create_compute_pipelines(
                     vk::PipelineCache::null(),
@@ -205,7 +239,7 @@ impl Gpu {
                     None,
                 )
                 .unwrap()[0];
-            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 4 }];
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 5 }];
             let dp = d
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),
@@ -268,6 +302,10 @@ impl Gpu {
 }
 
 
+fn f16_bytes(v: &[f16]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -281,17 +319,23 @@ impl Rng {
     }
 }
 
-/// Weight at (row, col) from the packed little-endian integers.
+/// Index of a value stored in 16-row panels; see GROUP in common.glsl.
+fn packed(row: usize, col: usize) -> usize {
+    ((row / 16 * (K / 32) + col / 32) * 16 + row % 16) * 32 + col % 32
+}
+
+/// Weight at a packed index from the packed little-endian integers.
 fn weight(w: &[u8], bits: usize, i: usize) -> f32 {
     if bits == 8 {
         w[i] as i8 as f32
     } else {
-        (((w[i / 2] >> (4 * (i % 2))) as i8) << 4 >> 4) as f32
+        // See common.glsl: low nibbles of each u32 come first, then high nibbles.
+        (((w[i / 8 * 4 + i % 4] >> (4 * (i / 4 % 2))) as i8) << 4 >> 4) as f32
     }
 }
 
 /// Largest error against a CPU calculation, relative to the typical output size.
-fn check(w: &[u8], s: &[f16], x: &[f16], y: &[f16], bits: usize, m: usize, n: usize, rng: &mut Rng) -> f64 {
+fn check(w: &[u8], s: &[f16], x: &[f32], y: &[f16], bits: usize, m: usize, n: usize, rng: &mut Rng) -> f64 {
     let (mut worst, mut sq) = (0f64, 0f64);
     let samples = 400;
     for i in 0..samples {
@@ -303,8 +347,9 @@ fn check(w: &[u8], s: &[f16], x: &[f16], y: &[f16], bits: usize, m: usize, n: us
         };
         let e: f64 = (0..K)
             .map(|k| {
-                let sc = s[r * (K / 32) + k / 32].to_f32();
-                (weight(w, bits, r * K + k) * sc) as f64 * x[t * K + k].to_f32() as f64
+                let i = packed(r, k);
+                let sc = s[i / 32].to_f32();
+                (weight(w, bits, i) * sc) as f64 * x[t * K + k] as f64
             })
             .sum();
         worst = worst.max((e - y[t * m + r].to_f32() as f64).abs());
@@ -330,41 +375,63 @@ fn main() {
             let w: Vec<u8> = (0..m * K * bits / 64).flat_map(|_| rng.next().to_le_bytes()).collect();
             let lim = if bits == 8 { 127.0 } else { 8.0 };
             let s: Vec<f16> = (0..m * K / 32).map(|_| f16::from_f32((0.5 + rng.unit()) * 0.05 / lim)).collect();
-            let (wb, sb) = (g.upload(&w), g.upload(bytemuck::cast_slice(&s.iter().map(|v| v.to_bits()).collect::<Vec<_>>())));
+            let (wb, sb) = (g.upload(&w), g.upload(&f16_bytes(&s)));
             let bytes = (w.len() + s.len() * 2) as f64;
-            let (rd, mv, mc, mp) = if bits == 8 {
-                (spv!("read8"), spv!("matvec8"), spv!("matmul_coop8"), spv!("matmul_plain8"))
+            let (rd, mv, mc, mi, md, mp) = if bits == 8 {
+                (spv!("read8"), spv!("matvec8"), spv!("matmul_coop8"), spv!("matmul_int88"), spv!("matmul_dot8"), spv!("matmul_plain8"))
             } else {
-                (spv!("read4"), spv!("matvec4"), spv!("matmul_coop4"), spv!("matmul_plain4"))
+                (spv!("read4"), spv!("matvec4"), spv!("matmul_coop4"), spv!("matmul_int84"), spv!("matmul_dot4"), spv!("matmul_plain4"))
             };
             for n in [1usize, 16, 64, 256] {
                 let x: Vec<f16> = (0..n * K).map(|_| f16::from_f32(rng.unit() * 2.0 - 1.0)).collect();
-                let xb = g.upload(bytemuck::cast_slice(&x.iter().map(|v| v.to_bits()).collect::<Vec<_>>()));
-                let yb = g.buffer((n * m * 2) as u64, false);
-                // (name, shader, [token tiles, row tiles] per workgroup)
-                let mut runs: Vec<(&str, &[u8], [u32; 2])> = vec![];
-                if n == 1 {
-                    runs.push(("read", rd, [1, 1]));
-                    for parts in [2, 4, 8, 16, 32] {
-                        runs.push(("matvec", mv, [parts, 128 / parts]));
+                // INT8 inputs: one scale per 32 values. The engine will do this on the GPU.
+                let pad = n.next_multiple_of(16); // panels always hold 16 tokens
+                let (mut xs, mut xq, mut xd) = (vec![f16::ZERO; pad * K / 32], vec![0i8; pad * K], vec![0f32; n * K]);
+                for i in 0..n * K / 32 {
+                    let c = &x[i * 32..][..32];
+                    let sc = f16::from_f32(c.iter().fold(0f32, |a, v| a.max(v.to_f32().abs())) / 127.0);
+                    let p = packed(i * 32 / K, i * 32 % K);
+                    xs[p / 32] = sc;
+                    for (j, v) in c.iter().enumerate() {
+                        xq[p + j] = (v.to_f32() / sc.to_f32()).round().clamp(-127.0, 127.0) as i8;
+                        xd[i * 32 + j] = xq[p + j] as f32 * sc.to_f32();
                     }
+                }
+                let xf: Vec<f32> = x.iter().map(|v| v.to_f32()).collect();
+                let xb = g.upload(&f16_bytes(&x));
+                let xqb = g.upload(bytemuck::cast_slice(&xq));
+                let xsb = g.upload(&f16_bytes(&xs));
+                let yb = g.buffer((n * m * 2) as u64, false);
+                // (name, shader, [token tiles, row tiles, depth] per workgroup)
+                let mut runs: Vec<(&str, &[u8], [u32; 3])> = vec![];
+                if n == 1 {
+                    runs.push(("read", rd, [1, 1, 0]));
+                    runs.push(("matvec", mv, [8, 16, 0]));
                 } else {
                     let t = (n as u32 / 16).min(4);
                     if g.coop {
-                        for r in [1, 4] {
-                            runs.push(("matmul_coop", mc, [t, r]));
+                        runs.push(("matmul_coop", mc, [t, 4, 0]));
+                    }
+                    if let Some(d) = g.int8_depth {
+                        for r in [2, 4] {
+                            runs.push(("matmul_int8", mi, [t, r, d]));
                         }
                     }
-                    runs.push(("matmul_plain", mp, [1, 1]));
+                    runs.push(("matmul_dot", md, [1, 1, 0]));
+                    runs.push(("matmul_plain", mp, [1, 1, 0]));
                 }
-                for (name, spv, [tt, rt]) in runs {
+                for (name, spv, tiles) in runs {
+                    let [tt, rt, _] = tiles;
                     let rows = if name == "matvec" { rt } else { 16 * rt };
                     let groups = [m as u32 / rows, if n == 1 { 1 } else { n as u32 / 16 / tt }];
-                    let t = g.run(spv, [tt, rt], [&wb, &sb, &xb, &yb], [K as u32, m as u32, n as u32], groups);
+                    let int8 = matches!(name, "matmul_int8" | "matmul_dot");
+                    let matrix = matches!(name, "matmul_int8" | "matmul_coop");
+                    let input = if int8 { &xqb } else { &xb };
+                    let t = g.run(spv, tiles, matrix, [&wb, &sb, input, &yb, &xsb], [K as u32, m as u32, n as u32], groups);
                     let note = if name == "read" {
                         String::from("-")
                     } else {
-                        let e = check(&w, &s, &x, &g.download(&yb), bits, m, n, &mut rng);
+                        let e = check(&w, &s, if int8 { &xd } else { &xf }, &g.download(&yb), bits, m, n, &mut rng);
                         format!("{e:.1e}{}", if e < 0.01 { "" } else { " WRONG" })
                     };
                     let size = if name == "read" { w.len() as f64 } else { bytes };
@@ -373,6 +440,8 @@ fn main() {
                         format!("{name} {tt}x{rt}"), t * 1e3, size / t / 1e9, 2.0 * (K * m * n) as f64 / t / 1e12
                     );
                 }
+                g.free(xqb);
+                g.free(xsb);
                 g.free(xb);
                 g.free(yb);
             }
