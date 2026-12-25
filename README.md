@@ -168,6 +168,32 @@ Iris won't listen beyond your own machine without a token. It doesn't encrypt tr
 behind a TLS proxy. **Never ship the token inside your game:** players' machines should talk to your game server, and
 your game server to Iris.
 
+## Run in a container
+
+For a cloud host. The image holds Iris with your adapter and the Vulkan drivers for AMD and Intel; NVIDIA's comes from the host. Models
+stay outside, so the image is small and contains nobody else's work.
+
+```sh
+docker build -t iris --build-context adapter=../iris-mymodel .     # run in this repository
+
+export IRIS_TOKEN=$(openssl rand -hex 32)
+docker run -d --name iris --restart unless-stopped --runtime nvidia -p 7878:7878 -e IRIS_TOKEN \
+  -v "$PWD/models:/data/models" -v iris-cache:/data/cache iris
+
+docker exec iris iris ctx my-model 128k /etc/iris/config.json      # any command works this way
+```
+
+- **The adapter's `Cargo.toml` must refer to Iris as `../iris-engine/...`.** Without `--build-context` you get a demo that writes nonsense,
+  which is enough to test a host.
+- **NVIDIA:** the host needs the driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
+  Use `--runtime nvidia`, or `--device nvidia.com/gpu=all`. With only `--gpus all`, some versions leave out what Vulkan needs.
+  Check with `docker run --rm --runtime nvidia iris gpus`.
+- **AMD and Intel:** use `--device /dev/dri --group-add $(stat -c %g /dev/dri/renderD128)` instead of `--runtime nvidia`. Not tested yet.
+- **Settings:** mount your own file over `/etc/iris/config.json`. Keep `/data/models` and `/data/cache` in it. The server runs as user 1000,
+  who must be able to write to both folders to set context sizes and bake prompts.
+- **Health checks:** `GET /health` needs no token. The server stops cleanly when Docker asks it to.
+- **The port isn't encrypted.** On the internet, publish it as `-p 127.0.0.1:7878:7878` and put a TLS proxy in front.
+
 ## Develop
 
 `cargo test --release` needs a GPU but no downloads. `IRIS_GPU=0` picks one; `cargo run --release -p iris-server --example

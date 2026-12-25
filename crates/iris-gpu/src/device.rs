@@ -126,7 +126,7 @@ impl Gpu {
         unsafe {
             let (entry, inst) = Self::instance()?;
             let all = Self::usable(inst)?;
-            ensure!(!all.is_empty(), "no GPU with Vulkan 1.3 found");
+            ensure!(!all.is_empty(), "no GPU with Vulkan 1.3 found; in a container, see \"Run in a container\" in the README");
             let infos = all.iter().map(|&pd| caps(entry, inst, pd)).collect::<Result<Vec<_>>>()?;
             let i = index.unwrap_or_else(|| infos.iter().position(|c| !c.integrated).unwrap_or(0));
             let pd = *all.get(i).with_context(|| format!("there is no GPU {i}"))?;

@@ -345,7 +345,7 @@ the fastest choice per GPU and driver.
 3. **First usable server:** done.
 4. **MoE, Engram, looping, linear attention, models larger than VRAM:** done. Sparse attention and sliding windows: done. Remaining: early exit, last-loop
    caching, and running spilled dense layers on the CPU.
-5. **Release:** cloud container, benchmarks, AMD testing.
+5. **Release:** cloud container: done, tested on NVIDIA. Remaining: benchmarks, AMD testing.
 
 ## Sources
 

@@ -1,0 +1,4 @@
+{
+  "listen": "0.0.0.0:7878",
+  "engine": { "models": "/data/models", "cache": "/data/cache" }
+}

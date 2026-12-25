@@ -109,8 +109,13 @@ fn start(registry: Registry, mut config: ServerConfig) -> Result<()> {
             .await
             .with_context(|| format!("listening on {}", config.listen))?;
         println!("listening on {}", listener.local_addr()?);
-        serve(registry, config, listener, async {
-            let _ = tokio::signal::ctrl_c().await;
+        // Containers and service managers ask with SIGTERM.
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        serve(registry, config, listener, async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
         })
         .await
     })
