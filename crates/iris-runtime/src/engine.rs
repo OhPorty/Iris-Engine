@@ -587,7 +587,7 @@ impl Engine {
             self.shared.prepare(&info).map_err(|e| Error { code: ErrorCode::Internal, message: format!("{e:#}") })?;
         let tokens = match prompt {
             Prompt::Prompt(t) => p.text.encode(t, true),
-            Prompt::Messages(m) => p.text.chat(m, false, &Default::default()),
+            Prompt::Messages(m) => p.text.chat_start(m),
         }
         .map_err(invalid)?;
         let work = Work::Bake(name.into());

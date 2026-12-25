@@ -101,6 +101,28 @@ impl Text {
         Ok(e.get_ids().to_vec())
     }
 
+    /// The part of a conversation starting with these messages that is the same whatever the user says next.
+    ///
+    /// Found by trying a few things a user could say. Formatting only the messages isn't enough: some templates refuse
+    /// a conversation without a user, and others format it differently.
+    pub fn chat_start(&self, messages: &[Message]) -> Result<Vec<u32>> {
+        if messages.last().is_none_or(|m| m.role == "user") {
+            return self.chat(messages, false, &Default::default());
+        }
+        let mut same: Option<Vec<u32>> = None;
+        for content in ["a", "The", "7", "(", "\"", "é"] {
+            let next = Message { role: "user".into(), content: content.into() };
+            let whole = self.chat(&[messages, &[next]].concat(), true, &Default::default())?;
+            same = Some(match same {
+                None => whole,
+                Some(s) => s.into_iter().zip(whole).take_while(|(a, b)| a == b).map(|p| p.0).collect(),
+            });
+        }
+        let same = same.unwrap_or_default();
+        ensure!(!same.is_empty(), "this model's chat template puts nothing before the user's message");
+        Ok(same)
+    }
+
     /// Formats a conversation with the model's own chat template. Special tokens inside messages are
     /// removed, so text typed by a player can't pose as another role.
     /// `options` are passed on to the template, for settings such as `enable_thinking`.

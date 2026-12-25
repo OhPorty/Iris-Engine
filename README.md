@@ -147,7 +147,7 @@ Presets: `4k` `8k` `16k` `24k` `32k` `64k` `128k` `256k` `512k` `1024k`. 1k is 1
   the context you chose and runs fewer at once; the rest wait their turn.
 - **A running server follows by itself** once the model has nothing to do. The setting is stored next to the model, in
   `<model>.settings.json`, so it moves with it. `ctx` in the config file changes the default for models without their own.
-- **Longer prompts take longer to read.** Bake the part that stays the same; see [PROTOCOL.md](PROTOCOL.md).
+- **Longer prompts take longer to read.** [Bake](#bake-your-instructions) the part that stays the same.
 
 ## Run a server
 
@@ -171,6 +171,36 @@ settings are documented in [`Config`](crates/iris-runtime/src/engine.rs).
 Iris won't listen beyond your own machine without a token. It doesn't encrypt traffic itself, so on the internet put it
 behind a TLS proxy. **Never ship the token inside your game:** players' machines should talk to your game server, and
 your game server to Iris.
+
+## Bake your instructions
+
+Most of what a game sends is the same every time: rules, lore, an item catalogue, the format to answer in. Bake that part once, and
+requests that start with it skip reading it.
+
+```sh
+curl http://127.0.0.1:7878/v1/models/my-model/prefixes -H "Authorization: Bearer $IRIS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "world-events", "messages": [{"role": "system", "content": "You choose the next event..."}]}'
+```
+
+Then send requests as usual, with exactly the same system message first. Iris finds the baked part by itself.
+
+Time to the first word, with about 250 tokens of instructions on an RTX 2060:
+
+| | Not baked | Baked |
+|---|---|---|
+| Dory 2.0 4B, 4 loops | 580 ms | 140 ms |
+| Qwen3.5-2B | 130 ms | 35 ms |
+| LFM3-1.7B | 27 ms, as it had just read them | 27 ms |
+
+- **Do this for models with linear attention,** such as Qwen 3.5 or Dory. They can't go back to an earlier point, so without baking
+  they read the instructions again for every request. Others reuse what they have read lately, and baking helps them after a
+  restart, or when much else has been asked in between.
+- **Bake when the game or server starts.** It is saved on disk, so doing it again costs little, and changed instructions are picked
+  up that way. Bake again after replacing the model file.
+- **Every character counts.** Put what changes, such as the player's name or the time, into the user message.
+- **Check `cached_tokens`** in a reply. If it is 0, the start of the prompt didn't match.
+
+[PROTOCOL.md](PROTOCOL.md#reusing-prompts) has the details.
 
 ## Run in a container
 

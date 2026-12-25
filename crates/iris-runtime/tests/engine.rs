@@ -307,6 +307,10 @@ fn converts_hugging_face_folders() {
         let mut tokenizer = iris_testkit::byte_tokenizer();
         tokenizer["added_tokens"] = json!([]); // these vocabularies have only the 256 bytes
         std::fs::write(src.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+        // Like some real ones, it insists on a user.
+        let template = "{%- if not messages | selectattr('role', 'equalto', 'user') | list %}{{ raise_exception('no user') }}{% endif %}\
+            {%- for m in messages %}[{{ m.role }}] {{ m.content }}\n{% endfor %}";
+        std::fs::write(src.join("chat_template.jinja"), template).unwrap();
         iris_runtime::convert(&all, &src, &d.0.join(format!("{name}.iris")), q8, |_, _| {}).unwrap();
     }
     let c = Config {
@@ -346,6 +350,27 @@ fn converts_hugging_face_folders() {
         e.unload(name).unwrap();
         let (f, done) = run(&e, request(&more, 12, ask));
         assert_eq!((f, done.cached_tokens), (again, prompt.len()));
+        // And through baked instructions, for different users.
+        let say = |role: &str, content: &str| json!({ "role": role, "content": content });
+        let rules = say("system", "You run the weather of a small island.");
+        let chat = |user: &str| -> Request {
+            let messages = json!([rules, say("user", user)]);
+            let format = json!({ "regex": "[a-z ]{400}" });
+            let ask =
+                json!({ "model": name, "messages": messages, "format": format, "max_tokens": 9, "temperature": 0 });
+            serde_json::from_value(ask).unwrap()
+        };
+        let users = ["What comes next?", "7 ships wait.", "\"Fog!\""];
+        let plain: Vec<_> = users.iter().map(|u| run(&e, chat(u)).0).collect();
+        let start: Prompt = serde_json::from_value(json!({ "messages": [rules] })).unwrap();
+        let (tx, rx) = channel();
+        let _r = e.bake(name, "rules", &start, None, move |v| _ = tx.send(v)).unwrap();
+        wait(&rx).unwrap();
+        for (user, plain) in users.iter().zip(plain) {
+            let (text, done) = run(&e, chat(user));
+            let same = "[system] You run the weather of a small island.\n[user] ".len();
+            assert_eq!((text, done.cached_tokens), (plain, same), "{user}");
+        }
     }
     let none = iris_runtime::convert(&Registry::new(), &d.0.join("dense"), &d.0.join("x.iris"), q8, |_, _| {});
     let none = format!("{:#}", none.unwrap_err());

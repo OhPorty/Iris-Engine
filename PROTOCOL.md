@@ -127,8 +127,8 @@ first**: rules, then reference data, then the current situation, then the reques
 without any setup, as long as you resend it unchanged.
 
 Bake the parts that are always the same. A baked prompt is saved to disk and survives restarts. It has to be baked again
-if the model file is replaced. With `messages`, bake the first messages and send them unchanged at the start of each
-request; there is no need to name the prefix.
+if the model file is replaced. With `messages`, bake the first messages, usually the system message, and send them unchanged at the start of
+each request; there is no need to name the prefix. Iris bakes everything up to where the user's words begin.
 
 **Models with linear attention** can't go back to an earlier point. A conversation continues for free if you resend it unchanged
 and add to its end, but a prompt that shares only the beginning starts over. For those, bake the shared beginning.
