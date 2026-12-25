@@ -31,6 +31,7 @@ const SHADERS: &[&str] = &[
     "rms_norm",
     "rope",
     "cache_write",
+    "cache_write8",
     "attention",
     "attention_coop",
     "attention_join",
@@ -47,7 +48,11 @@ fn main() {
     let experts = EXPERT_SHADERS.iter().flat_map(|n| [(n, "4", "x"), (n, "8", "x"), (n, "4", "y"), (n, "8", "y")]);
     // The "w" builds keep their history in 32 bits.
     let conv = [(&"conv", "", ""), (&"conv", "", "w"), (&"conv_keep", "", ""), (&"conv_keep", "", "w")];
-    for (name, bits, variant) in builds.chain(experts).chain(SHADERS.iter().map(|n| (n, "", ""))).chain(conv) {
+    // The "c" builds read an 8-bit cache.
+    let cached = [(&"attention", "", "c"), (&"attention_coop", "", "c")];
+    for (name, bits, variant) in
+        builds.chain(experts).chain(SHADERS.iter().map(|n| (n, "", ""))).chain(conv).chain(cached)
+    {
         let path = format!("shaders/{name}.comp");
         let mut o = CompileOptions::new().unwrap();
         o.set_target_env(TargetEnv::Vulkan, EnvVersion::Vulkan1_3 as u32);
@@ -63,6 +68,7 @@ fn main() {
                 o.add_macro_definition("SPILL", None);
             }
             "w" => o.add_macro_definition("WIDE", None),
+            "c" => o.add_macro_definition("CACHE8", None),
             _ => {}
         }
         o.set_include_callback(|name, _, _, _| {

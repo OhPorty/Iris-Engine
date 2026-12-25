@@ -100,6 +100,10 @@ pub const FAST_LIMIT: f32 = 0.03;
 
 #[derive(Debug)]
 pub struct Report {
+    /// Precise, with an 8-bit cache, against the CPU rounding the same way. The last three too.
+    pub kv8: f32,
+    /// The same without matrix hardware, where the cache is all that is rounded.
+    pub plain8: f32,
     pub exact: f32,
     pub fast: f32,
     /// Fast mode without matrix hardware, as on older AMD and Intel GPUs.
@@ -126,19 +130,19 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
         [70, 1, 33].iter().enumerate().map(|(s, &n)| prompt(&mut rng, plan.vocab, s as u32, n)).collect();
     let mut cpu = CpuModel::load(plan.clone(), store, seqs, ctx)?;
     let want = prompts.iter().map(|p| cpu.forward(p, loops)).collect::<Result<Vec<_>>>()?;
-    let options = Options { seqs, ctx, batch: 64, ..Default::default() };
+    let options = Options { seqs, ctx, batch: 64, kv8: false, ..Default::default() };
     let load = |precision| GpuModel::load(gpu, plan.clone(), store, Options { precision, ..options });
     // Each mode is compared with the CPU rounding the same way. How much that rounding changes this model's
     // output says how far a harmless difference in the last digit can spread.
-    let rounded = |round| -> Result<(Vec<_>, f32)> {
+    let rounded = |round, kv8| -> Result<(Vec<_>, f32)> {
         let mut cpu = CpuModel::load(plan.clone(), store, seqs, ctx)?;
-        cpu.round = round;
+        (cpu.round, cpu.kv8) = (round, kv8);
         let out = prompts.iter().map(|p| cpu.forward(p, loops)).collect::<Result<Vec<_>>>()?;
         let effect = want.iter().zip(&out).map(|(a, b)| difference(a, b)).fold(0.0, f32::max);
         Ok((out, effect))
     };
-    let (want_fast, fast_effect) = rounded(Round::Fast)?;
-    let (_, half_effect) = rounded(Round::Half)?;
+    let (want_fast, fast_effect) = rounded(Round::Fast, false)?;
+    let (_, half_effect) = rounded(Round::Half, false)?;
     let worst = |m: &mut GpuModel, want: &[Vec<Vec<f32>>]| -> Result<f32> {
         let mut w = 0f32;
         for (p, want) in prompts.iter().zip(want) {
@@ -195,6 +199,15 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
         }
     }
 
+    // From here on with an 8-bit cache, against the CPU rounding keys and values the same way.
+    let want = &rounded(Round::None, true)?.0;
+    let half = rounded(Round::Half, true)?.0;
+    let effect = want.iter().zip(&half).map(|(a, b)| difference(a, b)).fold(0.0, f32::max);
+    let limit8 = EXACT_LIMIT.max(3.0 * effect);
+    let off = Options { kv8: true, ..off };
+    let plain8 = worst(&mut GpuModel::load(gpu, plan.clone(), store, off)?, want)?;
+    let load = |precision| GpuModel::load(gpu, plan.clone(), store, Options { precision, kv8: true, ..options });
+    let kv8 = worst(&mut load(Precision::Precise)?, want)?;
     let mut fresh = load(Precision::Precise)?;
     let mut one_by_one = vec![];
     for t in &prompts[0] {
@@ -206,7 +219,7 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
     let mut fresh = load(Precision::Precise)?;
     let (mut mixed, mut expect) = (vec![], vec![]);
     for i in 0..70 {
-        for (p, w) in prompts.iter().zip(&want) {
+        for (p, w) in prompts.iter().zip(want) {
             if let Some(t) = p.get(i) {
                 mixed.push(*t);
                 expect.push(w[i].clone());
@@ -227,9 +240,23 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
         restored = restored.max(difference(&want[0][40..], &moved.forward(&tail, loops)?));
     }
 
-    let r = Report { restored, exact: e, fast: f, fallback: b, plain, spilled, spilled_bytes, cached, batched };
-    let ok = [e, plain, cached, batched, restored].iter().all(|d| *d < exact_limit) && f.max(b) < fast_limit;
-    ensure!(ok, "backends disagree (limits {exact_limit}, {fast_limit}): {r:?}");
+    let r = Report {
+        kv8,
+        plain8,
+        restored,
+        exact: e,
+        fast: f,
+        fallback: b,
+        plain,
+        spilled,
+        spilled_bytes,
+        cached,
+        batched,
+    };
+    let ok = [e, plain, plain8].iter().all(|d| *d < exact_limit)
+        && [kv8, cached, batched, restored].iter().all(|d| *d < limit8)
+        && f.max(b) < fast_limit;
+    ensure!(ok, "backends disagree (limits {exact_limit}, {limit8}, {fast_limit}): {r:?}");
     Ok(r)
 }
 

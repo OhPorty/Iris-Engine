@@ -31,6 +31,8 @@ pub struct Options {
     /// Most tokens processed in one step. Larger batches are split.
     pub batch: usize,
     pub precision: Precision,
+    /// Keep attention's keys and values in 8 bits instead of 16, with a scale for every 32.
+    pub kv8: bool,
     /// Use cooperative matrices where the GPU has them. Turned off to test the fallback.
     pub matrix_hardware: bool,
     /// Memory for recently used rows of each on-disk lookup table, in bytes.
@@ -47,6 +49,7 @@ impl Default for Options {
             ctx: 4096,
             batch: 256,
             precision: Precision::Auto,
+            kv8: true,
             matrix_hardware: true,
             table_cache: 64 << 20,
             vram: None,
@@ -129,7 +132,8 @@ impl Shader {
             | Shader::MatmulDot
             | Shader::MatmulPlain
             | Shader::Rope => &[3],
-            Shader::Map | Shader::RmsNorm | Shader::CacheWrite | Shader::Gather => &[2],
+            Shader::Map | Shader::RmsNorm | Shader::Gather => &[2],
+            Shader::CacheWrite => &[2, 3],
             Shader::Attention | Shader::AttentionCoop => &[4],
             Shader::AttentionJoin => &[2],
             Shader::Quantize | Shader::MoeRoute => &[1, 2],
@@ -170,9 +174,12 @@ impl Shader {
             (Shader::Map, _) => spv!("map"),
             (Shader::RmsNorm, _) => spv!("rms_norm"),
             (Shader::Rope, _) => spv!("rope"),
-            (Shader::CacheWrite, _) => spv!("cache_write"),
-            (Shader::Attention, _) => spv!("attention"),
-            (Shader::AttentionCoop, _) => spv!("attention_coop"),
+            (Shader::CacheWrite, false) => spv!("cache_write"),
+            (Shader::CacheWrite, true) => spv!("cache_write8"),
+            (Shader::Attention, false) => spv!("attention"),
+            (Shader::Attention, true) => spv!("attentionc"),
+            (Shader::AttentionCoop, false) => spv!("attention_coop"),
+            (Shader::AttentionCoop, true) => spv!("attention_coopc"),
             (Shader::AttentionJoin, _) => spv!("attention_join"),
             (Shader::Gather, _) => spv!("gather"),
             (Shader::Quantize, _) => spv!("quantize"),
@@ -335,9 +342,9 @@ fn conv_keep(plan: &Plan, reach: usize, ctx: usize) -> usize {
 }
 
 /// Bytes of VRAM one conversation of up to `ctx` tokens takes.
-pub fn conversation_bytes(plan: &Plan, ctx: usize) -> u64 {
+pub fn conversation_bytes(plan: &Plan, ctx: usize, kv8: bool) -> u64 {
     let of = |s: &iris_model::StateSpec| {
-        let (k, v) = state_bytes(plan, s.kind, ctx);
+        let (k, v) = state_bytes(plan, s.kind, ctx, kv8);
         (s.copies * (k + v)) as u64
     };
     plan.states.iter().map(of).sum()
@@ -355,10 +362,21 @@ fn conv_bytes(plan: &Plan) -> usize {
 }
 
 /// Bytes per sequence and pass in the first and second buffer of a state.
-fn state_bytes(plan: &Plan, kind: StateKind, ctx: usize) -> (usize, usize) {
+/// Values and scales are 8 bits only for head sizes that fit into tiles.
+fn in_8_bits(kv8: bool, head_dim: usize) -> bool {
+    kv8 && head_dim.is_multiple_of(16)
+}
+
+/// Where the scales of an 8-bit cache start. The values of every pass, sequence and head come first.
+fn scales_at(heads: usize, ctx: usize, head_dim: usize) -> u64 {
+    (heads * cache_len(ctx) * head_dim) as u64
+}
+
+fn state_bytes(plan: &Plan, kind: StateKind, ctx: usize, kv8: bool) -> (usize, usize) {
     match kind {
         StateKind::Attention { kv_heads, head_dim } => {
-            let n = cache_len(ctx) * kv_heads * head_dim * 2;
+            let per_head = if in_8_bits(kv8, head_dim) { head_dim + head_dim.div_ceil(32) * 2 } else { head_dim * 2 };
+            let n = cache_len(ctx) * kv_heads * per_head;
             (n, n)
         }
         StateKind::Conv { width, reach } => (conv_keep(plan, reach, ctx) * width * conv_bytes(plan), 0),
@@ -379,7 +397,7 @@ fn attention_group(gpu: &Gpu, head_dim: u32) -> u32 {
 /// How many of the heads that share keys and values one workgroup computes: two if they fit. Reading the cache once
 /// for more heads saves little and leaves parts of the GPU idle.
 fn heads_together(gpu: &Gpu, sharing: usize, head_dim: u32) -> usize {
-    let shared = 2 * (256 * 2 + 512 * 4 + 512 * 2 + 256 * 4 + 32 * 4);
+    let shared = 2 * (256 * 2 + 512 * 4 + 512 * 2 + 256 * 4 + 32 * 4) + 2 * 16 * head_dim * 2;
     let fits = head_dim % 16 != 0 || (64 <= gpu.caps.max_group && shared <= gpu.caps.max_shared);
     if sharing.is_multiple_of(2) && fits { 2 } else { 1 }
 }
@@ -684,9 +702,9 @@ impl GpuModel {
     /// How many conversations of `opt.ctx` tokens can be cached at once on this GPU, up to `opt.seqs`. Weights come
     /// first, unless they don't fit in VRAM anyway.
     pub fn fitting_seqs(gpu: &Gpu, plan: &Plan, weights: u64, opt: &Options) -> Result<usize> {
-        let each = conversation_bytes(plan, opt.ctx).max(1);
+        let each = conversation_bytes(plan, opt.ctx, opt.kv8).max(1);
         let largest = plan.states.iter().map(|s| {
-            let (k, v) = state_bytes(plan, s.kind, opt.ctx);
+            let (k, v) = state_bytes(plan, s.kind, opt.ctx, opt.kv8);
             (s.copies * k.max(v)) as u64
         });
         let free = gpu.free_vram().saturating_sub(RESERVE).min(opt.vram.unwrap_or(u64::MAX));
@@ -740,7 +758,7 @@ impl GpuModel {
             .states
             .iter()
             .map(|s| {
-                let (k, v) = state_bytes(&plan, s.kind, opt.ctx);
+                let (k, v) = state_bytes(&plan, s.kind, opt.ctx, opt.kv8);
                 let n = s.copies * opt.seqs;
                 Ok((buf(n * k)?, buf(n * v)?))
             })
@@ -1094,10 +1112,22 @@ impl GpuModel {
         ensure!(seq < self.opt.seqs && len <= self.opt.ctx, "sequence {seq} with {len} tokens is out of range");
         let mut out = vec![];
         for (s, (k, v)) in self.plan.states.iter().zip(&self.kv) {
-            let step = state_bytes(&self.plan, s.kind, self.opt.ctx).0 as u64;
+            let step = state_bytes(&self.plan, s.kind, self.opt.ctx, self.opt.kv8).0 as u64;
             for pass in 0..loops.unwrap_or(s.copies).min(s.copies) {
                 let at = (pass * self.opt.seqs + seq) as u64 * step;
                 match s.kind {
+                    StateKind::Attention { kv_heads, head_dim } if in_8_bits(self.opt.kv8, head_dim) => {
+                        let (ctx, d, groups) =
+                            (cache_len(self.opt.ctx) as u64, head_dim as u64, head_dim.div_ceil(32) as u64);
+                        let scales = scales_at(s.copies * self.opt.seqs * kv_heads, self.opt.ctx, head_dim);
+                        let first = ((pass * self.opt.seqs + seq) * kv_heads) as u64;
+                        for h in first..first + kv_heads as u64 {
+                            for b in [k.raw, v.raw] {
+                                out.push((b, h * ctx * d, len.next_multiple_of(16) as u64 * d));
+                                out.push((b, scales + h * ctx * groups * 2, len as u64 * groups * 2));
+                            }
+                        }
+                    }
                     StateKind::Attention { kv_heads, head_dim } => {
                         // Positions are stored in blocks of 16; see cache_write.comp.
                         let used = (len.next_multiple_of(16) * head_dim * 2) as u64;
@@ -1793,10 +1823,18 @@ impl GpuModel {
                             let kw = width(*k);
                             let (kh, d) = (spec.kv_heads as u32, spec.head_dim as u32);
                             let (ctx, base) = (cache_len(opt.ctx) as u32, (pass * opt.seqs) as u32);
+                            let kv8 = in_8_bits(opt.kv8, spec.head_dim);
+                            let heads = plan.states[*state].copies * opt.seqs * spec.kv_heads;
+                            let scales = scales_at(heads, opt.ctx, spec.head_dim);
                             for (x, cache) in [(k, ck), (v, cv)] {
                                 let push = [kw as u32, stride(kw) as u32, kh, d, ctx, base];
-                                let binds = [slot(*x), tokens, (cache.raw, 0)];
-                                r.run(Shader::CacheWrite, false, &[], &binds, &push, (kw / 4).div_ceil(64), n)?;
+                                let mut binds = vec![slot(*x), tokens, (cache.raw, 0)];
+                                let mut groups = kw / 4;
+                                if kv8 {
+                                    binds.push((cache.raw, scales));
+                                    groups = spec.kv_heads * spec.head_dim.div_ceil(32);
+                                }
+                                r.run(Shader::CacheWrite, kv8, &[], &binds, &push, groups.div_ceil(64), n)?;
                             }
                             let mut binds = vec![slot(*q), (ck.raw, 0), (cv.raw, 0), tokens, y];
                             let (mut each, mut top, mut block) = (0, 0, 0);
@@ -1850,6 +1888,9 @@ impl GpuModel {
                             } else {
                                 binds.push(tokens); // unused, but the shader names it
                             }
+                            if kv8 {
+                                binds.extend([(ck.raw, scales), (cv.raw, scales)]);
+                            }
                             // Heads that don't divide into 16s can't use the matrix version.
                             let kinds = if d % 16 == 0 {
                                 [(Shader::AttentionCoop, lists[0]), (Shader::Attention, lists[1])]
@@ -1891,12 +1932,12 @@ impl GpuModel {
                                         push[10] = splits as u32;
                                         let mut binds = binds.clone();
                                         binds[4] = (self.parts.raw, 0);
-                                        r.run(shader, false, &spec_const, &binds, &push, groups * splits, count)?;
+                                        r.run(shader, kv8, &spec_const, &binds, &push, groups * splits, count)?;
                                         let push = [st, spec.heads as u32, list as u32, splits as u32];
                                         let binds = [(self.parts.raw, 0), tokens, y];
                                         r.run(Shader::AttentionJoin, false, &[d], &binds, &push, spec.heads, count)?;
                                     } else {
-                                        r.run(shader, false, &spec_const, &binds, &push, groups, count)?;
+                                        r.run(shader, kv8, &spec_const, &binds, &push, groups, count)?;
                                     }
                                 }
                             }

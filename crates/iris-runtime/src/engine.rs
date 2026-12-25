@@ -68,6 +68,8 @@ pub struct Config {
     /// "auto", "fast" (8-bit layer inputs) or "precise" (16-bit; prompts are slower). Automatic means
     /// precise for models with linear attention and fast for the rest.
     pub precision: Precision,
+    /// Bits per value for attention's cache of keys and values: 8 or 16. 8 takes about half the memory.
+    pub kv_bits: u8,
 }
 
 impl Default for Config {
@@ -86,6 +88,7 @@ impl Default for Config {
             vram_mb: None,
             table_cache_mb: 64,
             precision: Precision::Auto,
+            kv_bits: 8,
         }
     }
 }
@@ -323,13 +326,14 @@ struct Prefix {
 struct PrefixHeader {
     version: u32,
     fingerprint: String,
+    kv_bits: u8,
     loops: Option<usize>,
     tokens: Vec<u32>,
     bytes: u64,
 }
 
 /// Bump when the layout of saved state changes.
-const PREFIX_VERSION: u32 = 3;
+const PREFIX_VERSION: u32 = 4;
 
 struct Shared {
     registry: Registry,
@@ -397,6 +401,7 @@ impl Engine {
     /// Opens a GPU (the first discrete one if `gpu` is `None`) and starts the engine thread.
     pub fn start(gpu: Option<usize>, registry: Registry, config: Config) -> Result<Engine> {
         ensure!(config.seqs > 0 && config.ctx > 1 && config.batch > 0, "seqs, ctx and batch must be positive");
+        ensure!([8, 16].contains(&config.kv_bits), "kv_bits must be 8 or 16");
         ensure!(config.shared_batch > 0, "shared_batch must be positive");
         ensure!(config.hot_idle >= 0.0 && config.warm_idle >= 0.0, "idle times can't be negative");
         fs::read_dir(&config.models).with_context(|| format!("reading models folder {}", config.models.display()))?;
@@ -645,7 +650,9 @@ impl Shared {
                 let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
                 if path.extension().is_some_and(|e| e == "prefix") && valid_name(&name) {
                     // Files from another model version, or damaged ones, are simply not used.
-                    if let Ok(prefix) = read_prefix(&path, &p.fingerprint, p.limits.ctx, p.plan.vocab) {
+                    if let Ok(prefix) =
+                        read_prefix(&path, &p.fingerprint, self.config.kv_bits, p.limits.ctx, p.plan.vocab)
+                    {
                         known.insert(name, Arc::new(prefix));
                     }
                 }
@@ -655,7 +662,7 @@ impl Shared {
     }
 }
 
-fn read_prefix(path: &Path, fingerprint: &str, ctx: usize, vocab: usize) -> Result<Prefix> {
+fn read_prefix(path: &Path, fingerprint: &str, kv_bits: u8, ctx: usize, vocab: usize) -> Result<Prefix> {
     let mut f = fs::File::open(path)?;
     let mut n = [0; 8];
     f.read_exact(&mut n)?;
@@ -664,7 +671,10 @@ fn read_prefix(path: &Path, fingerprint: &str, ctx: usize, vocab: usize) -> Resu
     let mut json = vec![0; n as usize];
     f.read_exact(&mut json)?;
     let h: PrefixHeader = serde_json::from_slice(&json)?;
-    ensure!(h.version == PREFIX_VERSION && h.fingerprint == fingerprint, "made for another model");
+    ensure!(
+        h.version == PREFIX_VERSION && h.fingerprint == fingerprint && h.kv_bits == kv_bits,
+        "made for another model"
+    );
     ensure!(h.bytes == size - 8 - n && h.tokens.len() < ctx, "doesn't fit");
     ensure!(h.tokens.iter().all(|&t| (t as usize) < vocab), "damaged");
     Ok(Prefix { tokens: h.tokens, loops: h.loops, path: path.into(), at: 8 + n, data: Mutex::default() })
@@ -1016,7 +1026,10 @@ impl Worker {
             // Better to unload a model nobody is using than to leave part of this one outside VRAM.
             let size = Store::open(&m.info.path).map_or(0, |s| s.size());
             let limits = m.info.ready.try_lock().ok().and_then(|p| p.as_ref().map(|p| (p.plan.clone(), p.limits)));
-            let size = size + limits.map_or(0, |(p, l)| l.seqs as u64 * iris_gpu::conversation_bytes(&p, l.ctx));
+            let size = size
+                + limits.map_or(0, |(p, l)| {
+                    l.seqs as u64 * iris_gpu::conversation_bytes(&p, l.ctx, self.shared.config.kv_bits == 8)
+                });
             if self.gpu.free_vram() < size + size / 4 + (512 << 20) {
                 for (_, o) in self.models.iter_mut().filter(|(n, o)| *n != name && o.hot.is_some() && o.idle()) {
                     o.hot = None;
@@ -1063,6 +1076,7 @@ impl Worker {
                     ctx: prepared.limits.ctx,
                     batch: c.batch,
                     precision,
+                    kv8: c.kv_bits == 8,
                     table_cache: c.table_cache_mb << 20,
                     vram: c.vram_mb.map(|m| (m.max(0.0) * 1048576.0) as u64),
                     ..Default::default()
@@ -1382,6 +1396,7 @@ impl Worker {
             let h = PrefixHeader {
                 version: PREFIX_VERSION,
                 fingerprint,
+                kv_bits: shared.config.kv_bits,
                 loops,
                 tokens: tokens.clone(),
                 bytes: data.len() as u64,

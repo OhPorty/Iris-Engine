@@ -68,27 +68,43 @@ fn check_reference(name: &str, adapter: &dyn Adapter) {
     println!("{name} CPU: {d:.1e}");
     assert!(d < 1e-4, "CPU differs from the reference by {d}");
     // Fast mode has to match the same rounding done on the CPU.
-    let effect = |round| {
+    let effect = |round, kv8| {
         let mut cpu = CpuModel::load(plan.clone(), &store, 1, 64).unwrap();
-        cpu.round = round;
+        (cpu.round, cpu.kv8) = (round, kv8);
         let out = cpu.forward(&batch, None).unwrap();
         let d = difference(&logits, &out);
         (out, d)
     };
-    let ((_, half), (rounded, fast_effect)) = (effect(Round::Half), effect(Round::Fast));
-    println!("{name}: rounding alone changes the worst logit by {half:.1e} (precise), {fast_effect:.1e} (fast)");
+    let ((_, half), (rounded, fast_effect)) = (effect(Round::Half, false), effect(Round::Fast, false));
+    let (small_cache, cache_effect) = effect(Round::None, true);
+    let (both, _) = effect(Round::Half, true);
+    // Keys that land between two of 8 bits' steps may go either way if their inputs differ in the last digit.
+    let half8 = difference(&small_cache, &both);
+    println!(
+        "{name}: rounding alone changes the worst logit by {half:.1e} (precise), {fast_effect:.1e} (fast), {cache_effect:.1e} (cache)"
+    );
     for gpu in gpus() {
         let rounds = gpu.caps.int8_depth.is_some() || gpu.caps.int8_dot;
         let fast = if rounds { &rounded } else { &logits };
-        for (precision, want, limit) in [
-            (Precision::Precise, &logits, EXACT_LIMIT.max(3.0 * half)),
-            (Precision::Fast, fast, FAST_LIMIT.max(fast_effect)),
-        ] {
-            let o = Options { seqs: 1, ctx: 64, batch: 64, precision, ..Default::default() };
+        // Without matrix hardware nothing else is rounded.
+        for (kv8, want) in [(false, &logits), (true, &small_cache)] {
+            let precision = Precision::Precise;
+            let o =
+                Options { seqs: 1, ctx: 64, batch: 64, precision, kv8, matrix_hardware: false, ..Default::default() };
             let mut m = GpuModel::load(&gpu, plan.clone(), &store, o).unwrap();
             let d = difference(want, &m.forward(&batch, None).unwrap());
-            println!("{name} {} {precision:?}: {d:.1e}", gpu.caps.name);
-            assert!(d < limit, "{} {precision:?} is off by {d}", gpu.caps.name);
+            assert!(d < 0.005, "{} without matrices, 8-bit cache {kv8}, is off by {d}", gpu.caps.name);
+        }
+        for (precision, kv8, want, limit) in [
+            (Precision::Precise, false, &logits, EXACT_LIMIT.max(3.0 * half)),
+            (Precision::Precise, true, &small_cache, EXACT_LIMIT.max(3.0 * half8)),
+            (Precision::Fast, false, fast, FAST_LIMIT.max(fast_effect)),
+        ] {
+            let o = Options { seqs: 1, ctx: 64, batch: 64, precision, kv8, ..Default::default() };
+            let mut m = GpuModel::load(&gpu, plan.clone(), &store, o).unwrap();
+            let d = difference(want, &m.forward(&batch, None).unwrap());
+            println!("{name} {} {precision:?}, 8-bit cache {kv8}: {d:.1e}", gpu.caps.name);
+            assert!(d < limit, "{} {precision:?} with 8-bit cache {kv8} is off by {d}", gpu.caps.name);
         }
     }
 }
@@ -512,20 +528,32 @@ fn long_histories_agree() {
         let tokens: Vec<_> = (0..n)
             .map(|p| Token { id: (p * 31 + p * p) % 301, seq: 1, pos: p, logits: p + 20 >= n || p % 100 == 0 })
             .collect();
-        let want = CpuModel::load(plan.clone(), &store, 2, ctx).unwrap().forward(&tokens, None).unwrap();
+        let cpu = |round, kv8| {
+            let mut cpu = CpuModel::load(plan.clone(), &store, 2, ctx).unwrap();
+            (cpu.round, cpu.kv8) = (round, kv8);
+            cpu.forward(&tokens, None).unwrap()
+        };
+        let (exact, small) = (cpu(Round::None, false), cpu(Round::None, true));
+        let effect = difference(&small, &cpu(Round::Half, true));
         for gpu in gpus() {
-            for matrix_hardware in [true, false] {
-                let opt =
-                    Options { seqs: 2, ctx, precision: Precision::Precise, matrix_hardware, ..Default::default() };
+            for (matrix_hardware, kv8) in [(true, false), (false, false), (true, true), (false, true)] {
+                let want = if kv8 { &small } else { &exact };
+                let limit = if kv8 && matrix_hardware { EXACT_LIMIT.max(3.0 * effect) } else { EXACT_LIMIT };
+                let precision = Precision::Precise;
+                let opt = Options { seqs: 2, ctx, precision, matrix_hardware, kv8, ..Default::default() };
                 let mut m = GpuModel::load(&gpu, plan.clone(), &store, opt).unwrap();
                 let got = m.forward(&tokens, None).unwrap();
-                let d = difference(&want, &got);
-                assert!(d < EXACT_LIMIT, "{}, matrices {matrix_hardware}: {d}", gpu.caps.name);
+                let d = difference(want, &got);
+                assert!(d < limit, "{}, matrices {matrix_hardware}, 8-bit cache {kv8}: {d}", gpu.caps.name);
                 // One at a time, where parts are joined.
                 let last = tokens.len() - 20;
                 let one: Vec<_> = tokens[last..].iter().flat_map(|t| m.forward(&[*t], None).unwrap()).collect();
                 let d = difference(&want[want.len() - 20..], &one);
-                assert!(d < EXACT_LIMIT, "{}, matrices {matrix_hardware}, single tokens: {d}", gpu.caps.name);
+                assert!(
+                    d < limit,
+                    "{}, matrices {matrix_hardware}, 8-bit cache {kv8}, single tokens: {d}",
+                    gpu.caps.name
+                );
             }
         }
     })

@@ -71,7 +71,7 @@ fn open(config: &Config, model: &str) -> Result<(PathBuf, Store)> {
 pub fn context(registry: &Registry, config: &Config, model: &str) -> Result<Context> {
     let (path, store) = open(config, model)?;
     let l = Limits::of(registry, config, &path, store.config())?;
-    let bytes = iris_gpu::conversation_bytes(&registry.plan(store.config())?, l.ctx);
+    let bytes = iris_gpu::conversation_bytes(&registry.plan(store.config())?, l.ctx, config.kv_bits == 8);
     let max = registry.adapter(store.config())?.max_ctx(store.config());
     Ok(Context { ctx: l.ctx, seqs: l.seqs, own: read(&path)?.ctx.is_some(), max, bytes })
 }

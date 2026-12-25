@@ -23,6 +23,8 @@ pub struct CpuModel {
     /// Token ids by sequence, for lookup tables.
     history: Vec<Vec<u32>>,
     pub round: Round,
+    /// Round keys and values to 8 bits, as the GPU's cache does.
+    pub kv8: bool,
 }
 
 impl CpuModel {
@@ -55,13 +57,13 @@ impl CpuModel {
                 (0..s.copies).map(|_| (vec![0.0; k], vec![0.0; v])).collect()
             })
             .collect();
-        Ok(CpuModel { plan, tensors, ctx, kv, history: vec![vec![0; ctx]; seqs], round: Round::None })
+        Ok(CpuModel { plan, tensors, ctx, kv, history: vec![vec![0; ctx]; seqs], round: Round::None, kv8: false })
     }
 
     /// Processes a batch and returns logits for each token that asked for them, in order.
     pub fn forward(&mut self, batch: &[Token], loops: Option<usize>) -> Result<Vec<Vec<f32>>> {
-        let CpuModel { plan, tensors, ctx, kv, history, round } = self;
-        let round = *round;
+        let CpuModel { plan, tensors, ctx, kv, history, round, kv8 } = self;
+        let (round, kv8) = (*round, *kv8);
         let exact = plan.exact_outputs();
         for t in batch {
             history[t.seq as usize][t.pos as usize] = t.id;
@@ -193,7 +195,14 @@ impl CpuModel {
                             let (k, v) = (&vals[k.0], &vals[v.0]);
                             // The GPU's cache holds 16-bit values.
                             let cached = if round == Round::None { Round::None } else { Round::Half };
-                            let (k, v) = (rounded(k, cached), rounded(v, cached));
+                            let (k, v) = if kv8 && spec.head_dim.is_multiple_of(16) {
+                                let heads = |x: &[f32]| -> Vec<f32> {
+                                    x.chunks(spec.head_dim).flat_map(|h| rounded(h, Round::Fast)).collect()
+                                };
+                                (heads(k), heads(v))
+                            } else {
+                                (rounded(k, cached), rounded(v, cached))
+                            };
                             attention(
                                 batch,
                                 *ctx,

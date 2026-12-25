@@ -25,6 +25,7 @@ fn start(dir: &TempDir, change: impl FnOnce(&mut Config)) -> Engine {
         batch: 64,
         shared_batch: 32,
         precision: Precision::Precise,
+        kv_bits: 16, // so that results don't depend on what else is in a batch
         ..Default::default()
     };
     change(&mut c);
@@ -130,7 +131,13 @@ fn output_follows_the_format() {
 
 #[test]
 fn baked_prompts_survive_a_restart() {
-    let (d, e) = with_model(|_| {});
+    for kv_bits in [8, 16] {
+        baked_prompts(kv_bits);
+    }
+}
+
+fn baked_prompts(kv_bits: u8) {
+    let (d, e) = with_model(|c| c.kv_bits = kv_bits);
     let lore = "You are Mira, a smith in Oakvale. You never leave the forge. ".repeat(4);
     let (tx, rx) = channel();
     let _r = e.bake("tiny", "mira", &Prompt::Prompt(lore.clone()), None, move |v| drop(tx.send(v))).unwrap();
@@ -141,7 +148,7 @@ fn baked_prompts_survive_a_restart() {
     assert_eq!(done.cached_tokens, lore.len());
     drop(e);
 
-    let e = start(&d, |_| {});
+    let e = start(&d, |c| c.kv_bits = kv_bits);
     let (again, done) = ask(&e);
     assert_eq!((again.as_str(), done.cached_tokens), (text.as_str(), lore.len()));
     // Found without naming it, too, and the result matches doing the work from scratch.
@@ -305,6 +312,7 @@ fn converts_hugging_face_folders() {
         ctx: 512,
         batch: 64,
         precision: Precision::Precise,
+        kv_bits: 16, // so that results don't depend on what else is in a batch
         ..Default::default()
     };
     let e = Engine::start(None, all, c).unwrap();

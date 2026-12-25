@@ -6,8 +6,8 @@ game for VRAM or frame time. The Unreal plugin will live in its own repository a
 over the network protocol described here.
 
 Status: dense, mixture-of-experts, Engram, looped, linear-attention and sparse-attention models work end to end, from a network request to
-generated text, and may be larger than VRAM. Two real
-models have been run, Qwen2.5-1.5B-Instruct and LFM3-1.7B. `spikes/vulkan-kernels` is the original kernel test.
+generated text, and may be larger than VRAM. Three real
+models have been run: Qwen2.5-1.5B-Instruct, LFM3-1.7B and Dory 2.0 4B, a looped hybrid. `spikes/vulkan-kernels` is the original kernel test.
 
 ## Decisions
 
@@ -17,7 +17,7 @@ models have been run, Qwen2.5-1.5B-Instruct and LFM3-1.7B. `spikes/vulkan-kernel
 | GPU | Vulkan 1.3 compute only, through `ash` and our own GLSL shaders | One backend for NVIDIA, AMD and Intel; kernel test shows it can reach the memory limit |
 | CPU | Slow, simple reference backend | Used to check GPU results, not to serve |
 | Models | None included | Developers add their own with the adapter guide |
-| Weights | Safetensors or 8/16-bit GGUF in, converted once to `.iris` | Those are the usual formats on Hugging Face; `.iris` is laid out for fast loading |
+| Weights | Safetensors or GGUF in, converted once to `.iris` | Those are the usual formats on Hugging Face; `.iris` is laid out for fast loading |
 | Scale | Batching from the start | A single-player game is a batch of one; an MMO adds servers |
 | License | MIT OR Apache-2.0 | Commercial and closed-source use allowed; Apache adds a patent grant |
 
@@ -74,6 +74,9 @@ its own, next to Iris, with a `main` that registers it and calls `iris_server::m
 What a sequence carries between steps comes in three kinds, each kept per loop pass:
 
 - **Attention:** keys and values of every token, in 16 bits. Can be cut back to any earlier token.
+- **Attention:** keys and values of every position, in 8 bits with a 16-bit scale for every 32 values (`kv_bits`). With LFM3-1.7B
+  perplexity goes from 25.23 to 25.24, and prefill at 26,000 tokens from 2,490 to 2,440 tokens/s. Matrix hardware can't
+  multiply 8-bit by 16-bit numbers, so blocks of 32 positions are unpacked for a pair of heads at a time.
 - **Convolution:** recent inputs. Models that can be cut back keep what the convolution can reach plus
   4,096 positions, so a conversation can drop up to that many tokens; otherwise only what it can still reach is kept.
 - **Recurrent:** a fixed amount of numbers rewritten at every token, as in linear attention.

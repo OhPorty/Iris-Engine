@@ -1,0 +1,30 @@
+#version 460
+// Stores keys or values in 8 bits, with one scale per 32 values of a head. Same layout as cache_write.comp in tiles of
+// 16 positions x 16 values. The scales are [pass][sequence][head][position][32 values].
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint width, stride, heads, d, ctx, base; };
+layout(binding = 0) readonly buffer X { vec4 x[]; };
+layout(binding = 1) readonly buffer T { Token tokens[]; };
+layout(binding = 2) writeonly buffer C { uint cache[]; };
+layout(binding = 3) writeonly buffer S { float16_t scales[]; };
+
+void main() {
+    uint groups = (d + 31) / 32, n = gl_WorkGroupID.y;
+    uint h = gl_GlobalInvocationID.x / groups, g = gl_GlobalInvocationID.x % groups;
+    if (h >= heads) return;
+    Token t = tokens[n];
+    uint count = min(8, d / 4 - g * 8), from = (n * stride + h * d) / 4 + g * 8;
+    vec4 v[8], m = vec4(0);
+    for (uint i = 0; i < count; i++) {
+        v[i] = x[from + i];
+        m = max(m, abs(v[i]));
+    }
+    float top = max(max(m.x, m.y), max(m.z, m.w)), inv = top > 0 ? 127.0 / top : 0.0;
+    uint head = ((base + t.seq) * heads + h) * ctx;
+    scales[(head + t.pos) * groups + g] = nearest(top / 127.0);
+    uint at = (head + t.pos / 16 * 16) * d / 4 + t.pos % 16 * 4;
+    for (uint i = 0; i < count; i++)
+        cache[at + (g * 2 + i / 4) * 64 + i % 4] = uint(pack32(i8vec4(clamp(round(v[i] * inv), -127.0, 127.0))));
+}

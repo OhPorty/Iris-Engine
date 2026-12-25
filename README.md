@@ -97,13 +97,13 @@ Steps:
        cargo run --release -- serve
 ````
 
-**From a GGUF file:** `convert` also accepts a folder with one `.gguf` file, if its weights are Q8_0, F16, BF16 or F32. Other GGUF
-formats would lose quality a second time and are refused. Put `config.json`, `tokenizer.json` and the other small files of the
+**From a GGUF file:** `convert` also accepts a folder with one `.gguf` file, with weights in F32, F16, BF16, Q8_0, Q6_K,
+Q5_K, Q4_K, Q4_0, IQ4_XS or IQ3_XXS. Keep the default 8 bits for those with fewer: rounding a second time to `--q4` costs quality. Put `config.json`, `tokenizer.json` and the other small files of the
 original model next to it, and add `gguf_name` to the adapter, because GGUF files name their tensors differently.
 
-What an adapter can use today: rotary attention (full or partial) with shared key/value heads, query/key normalization,
-gating and sliding windows; sparse attention over scored blocks; linear attention (gated DeltaNet); parallel residual streams; RMS norm, linear layers, biases, feed-forward layers, mixture of experts, on-disk n-gram
-tables (Engram), causal depthwise convolutions, gating, common activations, scaling, tied embeddings, and looped blocks. Matrix
+What an adapter can use today: attention with shared key/value heads, with or without rotary positions (full or partial), query/key normalization,
+gating and sliding windows; sparse attention over scored blocks; linear attention (gated DeltaNet, also with several updates per token); parallel residual streams; RMS norm, linear layers, biases, feed-forward layers, mixture of experts, on-disk n-gram
+tables (Engram), causal depthwise convolutions, gating, common activations, scaling, tied embeddings, and looped blocks with vectors that depend on the pass. Matrix
 input widths must be multiples of 32 and head sizes multiples of 8. Not available yet: layer norm, and vision
 or audio input.
 
@@ -161,7 +161,8 @@ cargo run --release -- serve config.json
 }
 ```
 
-Every setting is optional. `seqs` is the most requests that run at once per model. `vram_mb` limits each model's VRAM; the rest of its weights stay in system RAM. `precision` can be `fast` or `precise`. All
+Every setting is optional. `seqs` is the most requests that run at once per model. `vram_mb` limits each model's VRAM; the rest of its weights stay in system RAM. `precision` can be `fast` or `precise`. `kv_bits` is 8
+by default: requests in progress take half the memory of `16`, with nearly the same quality. All
 settings are documented in [`Config`](crates/iris-runtime/src/engine.rs).
 
 Iris won't listen beyond your own machine without a token. It doesn't encrypt traffic itself, so on the internet put it
