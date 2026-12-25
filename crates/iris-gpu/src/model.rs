@@ -603,9 +603,16 @@ struct Recorder<'a> {
     /// Command buffers for later parts, and the lookup tables they start with.
     later: std::vec::IntoIter<vk::CommandBuffer>,
     tables: Vec<usize>,
-    /// Buffers read and written since the last barrier.
+    /// Buffers read and written since the last wait of any kind.
     reads: Vec<vk::Buffer>,
     writes: Vec<vk::Buffer>,
+    /// Buffers kernels have used since the last full wait, and whether they wrote to them. Light waits don't make those
+    /// safe for copies and indirect dispatches.
+    used: HashMap<vk::Buffer, bool>,
+    /// Whether anything was copied since the last full wait. Light waits don't cover that either.
+    copied: bool,
+    /// Never wait lightly. Better where copies run alongside kernels, as with weights in system memory.
+    always_full: bool,
 }
 
 impl Recorder<'_> {
@@ -646,14 +653,23 @@ impl Recorder<'_> {
         let clash = binds
             .iter()
             .enumerate()
-            .any(|(i, (b, _))| self.writes.contains(b) || (writes.contains(&i) && self.reads.contains(b)))
-            || matches!(groups, Groups::Indirect(b, _) if self.writes.contains(&b));
+            .any(|(i, (b, _))| self.writes.contains(b) || (writes.contains(&i) && self.reads.contains(b)));
+        let indirect =
+            matches!(groups, Groups::Indirect(b, _) if self.writes.contains(&b) || self.used.get(&b) == Some(&true));
         // While profiling, kernels run one at a time so each can be timed.
-        if clash || self.timer.is_some() {
+        if indirect {
             self.barrier();
+        } else if clash || self.timer.is_some() {
+            self.light_barrier();
         }
         for (i, (b, _)) in binds.iter().enumerate() {
-            if writes.contains(&i) { self.writes.push(*b) } else { self.reads.push(*b) }
+            let wrote = writes.contains(&i);
+            if wrote {
+                self.writes.push(*b)
+            } else {
+                self.reads.push(*b)
+            }
+            *self.used.entry(*b).or_default() |= wrote;
         }
         let dev = &self.gpu.dev;
         unsafe {
@@ -689,7 +705,7 @@ impl Recorder<'_> {
             }
         }
         if let Some((pool, size)) = self.timer {
-            self.barrier();
+            self.light_barrier();
             self.log.push(s);
             assert!((self.log.len() as u32) < size);
             let at = vk::PipelineStageFlags::COMPUTE_SHADER;
@@ -713,26 +729,48 @@ impl Recorder<'_> {
     }
 
     fn copy(&mut self, from: &Buffer, to: &Buffer, size: u64) {
-        if self.reads.contains(&to.raw) || self.writes.contains(&to.raw) || self.timer.is_some() {
-            self.barrier();
-        }
-        self.writes.push(to.raw);
+        self.before_copy(Some(from.raw), to.raw);
         let region = [vk::BufferCopy::default().size(size)];
         unsafe { self.gpu.dev.cmd_copy_buffer(self.cmd, from.raw, to.raw, &region) };
     }
 
     fn fill(&mut self, b: &Buffer, value: u32) {
-        if self.reads.contains(&b.raw) || self.writes.contains(&b.raw) {
-            self.barrier();
-        }
-        self.writes.push(b.raw);
+        self.before_copy(None, b.raw);
         unsafe { self.gpu.dev.cmd_fill_buffer(self.cmd, b.raw, 0, vk::WHOLE_SIZE, value) };
     }
 
+    fn before_copy(&mut self, from: Option<vk::Buffer>, to: vk::Buffer) {
+        let busy = self.reads.contains(&to) || self.writes.contains(&to) || self.used.contains_key(&to);
+        let unfinished = from.is_some_and(|b| self.writes.contains(&b) || self.used.get(&b) == Some(&true));
+        if busy || unfinished || self.timer.is_some() {
+            self.barrier();
+        }
+        self.writes.push(to);
+        self.copied = true;
+    }
+
+    /// Waits for everything so far, whatever comes next.
     fn barrier(&mut self) {
         self.reads.clear();
         self.writes.clear();
+        self.used.clear();
+        self.copied = false;
         full_barrier(&self.gpu.dev, self.cmd);
+    }
+
+    /// Lets the next kernels see what earlier kernels wrote. On NVIDIA this takes a fraction of the time of a full wait,
+    /// and there are hundreds in a step.
+    fn light_barrier(&mut self) {
+        if self.copied || self.always_full {
+            return self.barrier();
+        }
+        self.reads.clear();
+        self.writes.clear();
+        use vk::{AccessFlags as A, PipelineStageFlags as S};
+        let (from, to) = (A::SHADER_WRITE, A::SHADER_READ | A::SHADER_WRITE);
+        let b = [vk::MemoryBarrier::default().src_access_mask(from).dst_access_mask(to)];
+        let (stage, none) = (S::COMPUTE_SHADER, vk::DependencyFlags::empty());
+        unsafe { self.gpu.dev.cmd_pipeline_barrier(self.cmd, stage, stage, none, &b, &[], &[]) }
     }
 }
 
@@ -1622,6 +1660,9 @@ impl GpuModel {
             log: vec![],
             reads: vec![],
             writes: vec![],
+            used: HashMap::new(),
+            copied: false,
+            always_full: !scratch.is_empty(),
             later: later.to_vec().into_iter(),
             tables: vec![],
         };

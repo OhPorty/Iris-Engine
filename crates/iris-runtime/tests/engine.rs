@@ -199,7 +199,7 @@ fn requests_can_be_stopped() {
     assert!(d.reason == Reason::Cancelled && d.output_tokens < 450, "{d:?}");
 
     let mut timed = long();
-    timed.deadline_ms = Some(60);
+    timed.deadline_ms = Some(20);
     let (text, d) = run(&e, timed);
     assert!(d.reason == Reason::Deadline && !text.is_empty(), "keeps what was written: {d:?}");
     assert!(d.total_ms < 400.0, "{d:?}");
