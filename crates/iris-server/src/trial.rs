@@ -96,7 +96,7 @@ impl Trial {
         let t: Trial = serde_json::from_str(text)?;
         ensure!(!t.cases.is_empty(), "there are no cases to run");
         ensure!(t.runs > 0, "runs must be at least 1");
-        const SETTINGS: [&str; 9] = [
+        const SETTINGS: [&str; 10] = [
             "max_tokens",
             "temperature",
             "top_k",
@@ -106,6 +106,7 @@ impl Trial {
             "stop",
             "loops",
             "deadline_ms",
+            "template",
         ];
         if let Some(k) = t.settings.keys().find(|k| !SETTINGS.contains(&k.as_str())) {
             bail!("unknown setting {k:?}; the settings are {}", SETTINGS.join(", "));

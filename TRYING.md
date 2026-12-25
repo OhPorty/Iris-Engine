@@ -44,7 +44,7 @@ It runs the engine itself, so stop a server that is using the same GPU first, or
 | `instructions` | What stays the same for every request. A string or a list of lines |
 | `format` | As in [PROTOCOL.md](PROTOCOL.md#formats). Leave it out for plain text |
 | `show_format` | `true` by default: adds the JSON schema to the instructions. The exact text is printed, so your game can send the same |
-| `settings` | `max_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `repetition_penalty`, `stop`, `loops`, `deadline_ms` |
+| `settings` | `max_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `repetition_penalty`, `stop`, `loops`, `deadline_ms`, `template` |
 | `runs` | Repeats of each case, 3 by default. The seeds are fixed, so a trial can be repeated |
 | `models` | Which models to compare. All of them if left out |
 | `cases` | Sample requests: `input`, and `checks` for that case only |
@@ -65,7 +65,9 @@ entry of a list, and without `field` the check is about the whole result.
 - **Write every rule you check into the instructions.** The model can't follow a price limit it was never told about.
 - **Let the format do what it can.** `enum`, `minimum` and `maxLength` can't be broken. Checks are for what depends on the case.
 - **Put a short `reason` field first** when the model has to decide something. What it writes there guides what follows.
-- **Leave room.** Texts that hit `maxLength` stop in the middle of a sentence. Ask for something short and allow a bit more.
+- **Leave room.** Texts that hit `maxLength` stop in the middle of a word, and the checks don't notice. Say in the instructions how many
+  words you want, and set `maxLength` to about twice that.
+- **Say what a field means,** not only its limits. Explaining who pays `sell_price` in `trials/loot.json` took one model from 44 to 60 of 60.
 - **Do the arithmetic and the balancing in your game.** Models are good at names, descriptions and picking from a list, and unreliable
   with numbers. Use what the model returns as input to your own rules.
 - **Run enough repeats before trusting a difference.** With 9 results, one more or less is luck. Use 50 or more to compare models.

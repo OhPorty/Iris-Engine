@@ -3,7 +3,7 @@ use iris_gpu::{Gpu, GpuModel, Options, Precision};
 use iris_model::{
     Adapter, Attention, DeltaNet, Loops, Moe, Plan, PlanBuilder, Score, TensorKind, Token, Unary, blocks,
 };
-use iris_store::{Format, SafeTensors, Store, Writer, quantize};
+use iris_store::{Format, Store, TensorFiles, Writer, quantize};
 use iris_testkit::{
     EXACT_LIMIT, ExampleCombined, ExampleDecoder, ExampleEngram, ExampleHybrid, ExampleMoe, FAST_LIMIT, NgramPicker,
     Report, conformance, difference, on_gpu, random_weights,
@@ -38,7 +38,7 @@ fn check_reference(name: &str, adapter: &dyn Adapter) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let want: Json = serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).unwrap()).unwrap();
     let plan = adapter.plan(&want["config"]).unwrap();
-    let src = SafeTensors::open(&[dir.join(format!("{name}.safetensors"))]).unwrap();
+    let src = TensorFiles::open(&[dir.join(format!("{name}.safetensors"))]).unwrap();
     let file = Temp::new(name);
     let format = |k| match k {
         TensorKind::Vector => Format::F32,
@@ -318,9 +318,14 @@ fn everything(loops: Option<Loops>) -> Plan {
                 qk_norm: (i > 1).then_some(1e-6),
                 rotary_dims: (i == 2).then_some(12),
                 gated: i == 0,
+                window: (i % 2 == 1).then_some(9 + 30 * i),
                 ..Default::default()
             };
             let h = blocks::rotary_attention(b, h, &format!("{i}.attn"), &a);
+            let h = b.truncated_rope(h, 32, 5 + i, 1e4);
+            let gates = b.linear(x, &format!("{i}.gates"), 3);
+            let gates = b.unary(Unary::Sigmoid, gates);
+            let h = b.gate(gates, h);
             let h = b.mul_vector(h, &format!("{i}.scale"));
             x = b.add(x, h);
             let h = b.rms_norm(x, &format!("{i}.n2"), 1e-6);
@@ -392,7 +397,7 @@ fn mistakes_are_reported() {
     on_gpu(|| {
         let mut b = PlanBuilder::new(64);
         let x = b.embed("embed", 32);
-        let bad = Attention { heads: 3, kv_heads: 1, head_dim: 16, scale: 1.0 };
+        let bad = Attention { heads: 3, kv_heads: 1, head_dim: 16, scale: 1.0, window: None };
         b.attention(x, x, x, bad);
         assert!(b.finish(x).unwrap_err().to_string().contains("attention"));
 

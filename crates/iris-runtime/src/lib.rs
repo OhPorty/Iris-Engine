@@ -33,13 +33,16 @@ impl Registry {
     }
 
     pub fn plan(&self, config: &serde_json::Value) -> Result<Plan> {
+        self.adapter(config)?.plan(config)
+    }
+
+    fn adapter(&self, config: &serde_json::Value) -> Result<&Arc<dyn Adapter>> {
         let name = config["architectures"][0].as_str().context("config.json doesn't name an architecture")?;
-        let adapter = self.0.get(name).with_context(|| {
+        self.0.get(name).with_context(|| {
             let mut known: Vec<_> = self.0.keys().map(String::as_str).collect();
             known.sort();
             let known = if known.is_empty() { "none".into() } else { known.join(", ") };
             format!("no adapter for {name}; this build supports: {known}")
-        })?;
-        adapter.plan(config)
+        })
     }
 }

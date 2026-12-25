@@ -97,10 +97,14 @@ Steps:
        cargo run --release -- serve
 ````
 
-What an adapter can use today: rotary attention (full or partial) with shared key/value heads, query/key normalization and
-gating; sparse attention over scored blocks; linear attention (gated DeltaNet); parallel residual streams; RMS norm, linear layers, biases, feed-forward layers, mixture of experts, on-disk n-gram
+**From a GGUF file:** `convert` also accepts a folder with one `.gguf` file, if its weights are Q8_0, F16, BF16 or F32. Other GGUF
+formats would lose quality a second time and are refused. Put `config.json`, `tokenizer.json` and the other small files of the
+original model next to it, and add `gguf_name` to the adapter, because GGUF files name their tensors differently.
+
+What an adapter can use today: rotary attention (full or partial) with shared key/value heads, query/key normalization,
+gating and sliding windows; sparse attention over scored blocks; linear attention (gated DeltaNet); parallel residual streams; RMS norm, linear layers, biases, feed-forward layers, mixture of experts, on-disk n-gram
 tables (Engram), causal depthwise convolutions, gating, common activations, scaling, tied embeddings, and looped blocks. Matrix
-input widths must be multiples of 32 and head sizes multiples of 8. Not available yet: sliding windows, layer norm, and vision
+input widths must be multiples of 32 and head sizes multiples of 8. Not available yet: layer norm, and vision
 or audio input.
 
 ### 8 or 4 bits?
@@ -112,6 +116,9 @@ Measured with Qwen2.5-1.5B-Instruct on 2,048 tokens of text (lower perplexity is
 | Original, 16-bit | 26.81 | 3.09 GB |
 | 8-bit, the default | 26.88 | 1.65 GB |
 | 4-bit (`--q4`) | 29.06 | 0.99 GB |
+
+With LFM3-1.7B, converted from its 8-bit GGUF file: 25.22 for those weights in the original code, 25.24 in Iris with 8 bits
+(1.86 GB), and 27.41 with 4 bits (1.12 GB). Compare numbers only within one model.
 
 Use 8 bits if the model fits. Small models suffer more from 4 bits than large ones.
 

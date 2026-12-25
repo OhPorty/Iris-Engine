@@ -12,6 +12,12 @@ pub trait Adapter: Send + Sync {
     /// Builds the plan from the model's parsed `config.json`. Tensor names must be the names used
     /// in the model's safetensors files.
     fn plan(&self, config: &serde_json::Value) -> Result<Plan>;
+
+    /// The name a tensor has in GGUF files of this architecture. Only needed to convert those.
+    fn gguf_name(&self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
 }
 
 /// A tensor computed at run time, with one row per token.
@@ -96,7 +102,7 @@ pub enum Binary {
 
 /// Attention over everything the sequence has seen so far. The backend appends `k` and `v` to the
 /// sequence's cache first.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Attention {
     pub heads: usize,
     /// Fewer than `heads` means keys and values are shared between groups of heads.
@@ -104,6 +110,8 @@ pub struct Attention {
     pub head_dim: usize,
     /// Multiplies the query-key products; normally `1 / sqrt(head_dim)`.
     pub scale: f32,
+    /// Sliding window: how many of the latest tokens can be attended to, including the current one.
+    pub window: Option<usize>,
 }
 
 /// Restricts attention to the most relevant parts of a long sequence. Tokens are grouped into blocks, each with
@@ -204,6 +212,12 @@ pub enum Op {
         x: Value,
         out: Value,
     },
+    /// Splits `x` into one part per gate and multiplies each by its gate.
+    Gate {
+        gates: Value,
+        x: Value,
+        out: Value,
+    },
     /// Splits `x` into parts as wide as the result and adds them up.
     Merge {
         x: Value,
@@ -266,11 +280,12 @@ pub enum Op {
         out: Value,
     },
     /// Rotary position embedding of the first `dims` values of each head, pairing each with the one
-    /// `dims / 2` further on.
+    /// `dims / 2` further on. Only the first `pairs` of them are rotated.
     Rope {
         x: Value,
         head_dim: usize,
         dims: usize,
+        pairs: usize,
         theta: f32,
         out: Value,
     },
@@ -320,6 +335,7 @@ impl Op {
             | Op::Lookup { out, .. }
             | Op::GroupDot { out, .. }
             | Op::Spread { out, .. }
+            | Op::Gate { out, .. }
             | Op::Merge { out, .. }
             | Op::Conv { out, .. }
             | Op::Slice { out, .. }
@@ -343,6 +359,7 @@ impl Op {
             Op::GroupDot { a, b, .. } => vec![a, b],
             Op::Spread { gates, x, .. } => gates.into_iter().chain([x]).collect(),
             Op::Merge { x, .. } => vec![x],
+            Op::Gate { gates, x, .. } => vec![gates, x],
             Op::DeltaNet { q, k, v, beta, decay, .. } => vec![q, k, v, beta, decay],
             Op::Conv { x, .. }
             | Op::Slice { x, .. }
@@ -632,11 +649,21 @@ impl PlanBuilder {
 
     /// Rotates only the first `dims` values of each head.
     pub fn partial_rope(&mut self, x: Value, head_dim: usize, dims: usize, theta: f32) -> Value {
+        self.any_rope(x, head_dim, dims, dims / 2, theta)
+    }
+
+    /// Rotates only the first `pairs` pairs, but pairs and spaces them as if the whole head were rotated.
+    /// Not the same as [`PlanBuilder::partial_rope`]; check which one a model uses.
+    pub fn truncated_rope(&mut self, x: Value, head_dim: usize, pairs: usize, theta: f32) -> Value {
+        self.any_rope(x, head_dim, head_dim, pairs, theta)
+    }
+
+    fn any_rope(&mut self, x: Value, head_dim: usize, dims: usize, pairs: usize, theta: f32) -> Value {
         let w = self.width(x);
         let ok = dims > 0 && dims % 2 == 0 && dims <= head_dim && w % head_dim == 0;
         self.check(ok, || format!("rope: {dims} of head size {head_dim} doesn't fit width {w}"));
         let out = self.value(w);
-        self.ops.push(Op::Rope { x, head_dim, dims, theta, out });
+        self.ops.push(Op::Rope { x, head_dim, dims, pairs, theta, out });
         out
     }
 
@@ -675,6 +702,8 @@ impl PlanBuilder {
             && self.width(k) == kw
             && self.width(v) == kw
             && spec.kv_heads > 0
+            && spec.window != Some(0)
+            && (spec.window.is_none() || index.is_none())
             && spec.heads.is_multiple_of(spec.kv_heads)
             && spec.head_dim.is_multiple_of(8);
         self.check(ok, || format!("attention: inputs don't fit {spec:?}"));
@@ -722,6 +751,15 @@ impl PlanBuilder {
         self.check(w.is_multiple_of(4), || format!("spread: width {w} is not a multiple of 4"));
         let out = self.value(self.width(gates) * w);
         self.ops.push(Op::Spread { gates: Some(gates), x, out });
+        out
+    }
+
+    /// Splits `x` into one equal part per gate, such as attention heads, and multiplies each by its gate.
+    pub fn gate(&mut self, gates: Value, x: Value) -> Value {
+        let (g, w) = (self.width(gates), self.width(x));
+        self.check(w % (g * 4) == 0, || format!("gate: {g} gates don't fit width {w}"));
+        let out = self.value(w);
+        self.ops.push(Op::Gate { gates, x, out });
         out
     }
 

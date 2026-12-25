@@ -17,6 +17,8 @@ pub struct RotaryAttention {
     pub gated: bool,
     /// Attend only to the best blocks of a long sequence.
     pub sparse: Option<Sparse>,
+    /// Attend only to this many of the latest tokens.
+    pub window: Option<usize>,
 }
 
 /// Settings of [`BlockIndex`]. Uses tensors `indexer.index_qk_proj`, `indexer.q_layernorm` and
@@ -57,6 +59,7 @@ pub fn rotary_attention(b: &mut PlanBuilder, x: Value, prefix: &str, a: &RotaryA
         kv_heads: a.kv_heads,
         head_dim: a.head_dim,
         scale: 1.0 / (a.head_dim as f32).sqrt(),
+        window: a.window,
     };
     let mut y = match a.sparse {
         None => b.attention(q, k, v, spec),

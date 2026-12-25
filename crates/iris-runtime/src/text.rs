@@ -103,16 +103,24 @@ impl Text {
 
     /// Formats a conversation with the model's own chat template. Special tokens inside messages are
     /// removed, so text typed by a player can't pose as another role.
-    pub fn chat(&self, messages: &[Message], reply: bool) -> Result<Vec<u32>> {
+    /// `options` are passed on to the template, for settings such as `enable_thinking`.
+    pub fn chat(&self, messages: &[Message], reply: bool, options: &serde_json::Map<String, Json>) -> Result<Vec<u32>> {
         let env = self.template.as_ref().context("this model has no chat template; send `prompt` instead")?;
         ensure!(!messages.is_empty(), "messages is empty");
         let clean: Vec<_> = messages
             .iter()
             .map(|m| Jinja::from_pairs([("role", self.clean(&m.role)), ("content", self.clean(&m.content))]))
             .collect();
-        let context = minijinja::context! {
-            messages => Jinja::from(clean), add_generation_prompt => reply, bos_token => self.bos.as_str(), eos_token => self.eos.as_str(),
-        };
+        let own = [
+            ("messages", Jinja::from(clean)),
+            ("add_generation_prompt", reply.into()),
+            ("bos_token", self.bos.as_str().into()),
+            ("eos_token", self.eos.as_str().into()),
+        ];
+        // The template's own variables can't be replaced.
+        let given = options.iter().filter(|(k, _)| !own.iter().any(|(o, _)| o == k));
+        let given: Vec<_> = given.map(|(k, v)| (k.as_str(), plain(v))).collect();
+        let context = Jinja::from_pairs(given.into_iter().chain(own));
         let text = env.get_template("chat")?.render(context).context("applying the chat template")?;
         self.encode(&text, false)
     }
@@ -164,6 +172,17 @@ impl Text {
 /// First byte llguidance gives special tokens; it never appears in UTF-8.
 fn toktrie_marker() -> u8 {
     0xFF
+}
+
+/// Template options are simple values; anything else is passed as text.
+fn plain(v: &Json) -> Jinja {
+    match v {
+        Json::Null => Jinja::from(()),
+        Json::Bool(b) => (*b).into(),
+        Json::Number(n) => n.as_i64().map_or_else(|| n.as_f64().unwrap_or(0.0).into(), Jinja::from),
+        Json::String(s) => s.as_str().into(),
+        other => other.to_string().into(),
+    }
 }
 
 fn compile_template(source: String) -> Result<Environment<'static>> {

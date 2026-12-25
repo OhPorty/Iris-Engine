@@ -83,6 +83,11 @@ impl CpuModel {
                             let dot = |(a, b): (&[f32], &[f32])| a.iter().zip(b).map(|(a, b)| a * b).sum();
                             vals[a.0].chunks_exact(g).zip(vals[b.0].chunks_exact(g)).map(dot).collect()
                         }
+                        Op::Gate { gates, x, .. } => {
+                            let part = plan.widths[x.0] / plan.widths[gates.0];
+                            let parts = vals[x.0].chunks_exact(part).zip(&vals[gates.0]);
+                            parts.flat_map(|(x, g)| x.iter().map(move |x| x * g)).collect()
+                        }
                         Op::Merge { x, out } => {
                             let w = plan.widths[out.0];
                             let sum =
@@ -164,11 +169,11 @@ impl CpuModel {
                                 .flat_map(|(x, s)| moe(x, s, parts, spec, round))
                                 .collect()
                         }
-                        Op::Rope { x, head_dim, dims, theta, .. } => {
+                        Op::Rope { x, head_dim, dims, pairs, theta, .. } => {
                             let (mut y, w) = (vals[x.0].clone(), plan.widths[x.0]);
                             for (row, t) in y.chunks_exact_mut(w).zip(batch) {
                                 for head in row.chunks_exact_mut(*head_dim) {
-                                    rotate(head, t.pos as usize, *dims, *theta);
+                                    rotate(head, t.pos as usize, *dims, *pairs, *theta);
                                 }
                             }
                             y
@@ -291,7 +296,7 @@ fn select_blocks(
         let mean: Vec<f32> = (0..d).map(|i| all.iter().skip(i).step_by(d).sum::<f32>() / s.block as f32).collect();
         let norm = (mean.iter().map(|v| v * v).sum::<f32>() / d as f32 + s.eps).sqrt();
         let mut key: Vec<f32> = mean.iter().zip(scale).map(|(v, s)| v / norm * s).collect();
-        rotate(&mut key, b * s.block, s.rotary_dims, s.theta);
+        rotate(&mut key, b * s.block, s.rotary_dims, s.rotary_dims / 2, s.theta);
         key
     };
     let pick = |(t, q): (&Token, &[f32])| {
@@ -312,9 +317,9 @@ fn select_blocks(
 }
 
 /// Rotary embedding of one head at a position.
-fn rotate(head: &mut [f32], pos: usize, dims: usize, theta: f32) {
+fn rotate(head: &mut [f32], pos: usize, dims: usize, pairs: usize, theta: f32) {
     let half = dims / 2;
-    for i in 0..half {
+    for i in 0..pairs {
         let a = pos as f32 * theta.powf(-(i as f32) / half as f32);
         let (u, v) = (head[i], head[i + half]);
         head[i] = u * a.cos() - v * a.sin();
@@ -344,6 +349,10 @@ fn attention(
             let mut s: Vec<f32> = (0..=t.pos as usize)
                 .map(|p| q.iter().zip(&cache.0[at(p)..]).map(|(a, b)| a * b).sum::<f32>() * a.scale)
                 .collect();
+            if let Some(w) = a.window {
+                let hidden = s.len().saturating_sub(w);
+                s[..hidden].fill(f32::NEG_INFINITY);
+            }
             if let Some(allowed) = allowed {
                 s.iter_mut().zip(&allowed[i]).filter(|x| !x.1).for_each(|x| *x.0 = f32::NEG_INFINITY);
             }

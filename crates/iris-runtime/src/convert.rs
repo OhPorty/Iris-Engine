@@ -1,11 +1,11 @@
 //! Turns a Hugging Face model folder into a `.iris` file.
 use crate::{Registry, text};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use iris_model::{Op, TensorKind};
-use iris_store::{Format, SafeTensors, Writer, quantize};
+use iris_store::{Format, TensorFiles, Writer, quantize};
 use std::{fs, path::Path};
 
-/// Reads `config.json`, the tokenizer files and every `.safetensors` file in `src`.
+/// Reads `config.json`, the tokenizer files, and either every `.safetensors` file or one `.gguf` file in `src`.
 pub fn convert(
     registry: &Registry,
     src: &Path,
@@ -16,11 +16,20 @@ pub fn convert(
     let config = fs::read(src.join("config.json")).with_context(|| format!("{} has no config.json", src.display()))?;
     let config: serde_json::Value = serde_json::from_slice(&config).context("reading config.json")?;
     let plan = registry.plan(&config)?;
-    let mut files: Vec<_> = fs::read_dir(src)?.collect::<Result<Vec<_>, _>>()?.into_iter().map(|e| e.path()).collect();
-    files.retain(|p| p.extension().is_some_and(|e| e == "safetensors"));
-    files.sort();
-    ensure!(!files.is_empty(), "{} has no .safetensors files", src.display());
-    let weights = SafeTensors::open(&files)?;
+    let files: Vec<_> = fs::read_dir(src)?.collect::<Result<Vec<_>, _>>()?.into_iter().map(|e| e.path()).collect();
+    let of = |kind: &str| -> Vec<_> { files.iter().filter(|p| p.extension().is_some_and(|e| e == kind)).collect() };
+    let weights = match (&of("safetensors")[..], &of("gguf")[..]) {
+        ([], []) => bail!("{} has no .safetensors or .gguf file", src.display()),
+        ([], [file]) => {
+            let mut w = TensorFiles::open_gguf(file)?;
+            let adapter = registry.adapter(&config)?;
+            let named = plan.tensors.iter().filter_map(|t| Some((t.name.clone(), adapter.gguf_name(&t.name)?)));
+            w.rename(named);
+            w
+        }
+        ([], _) => bail!("{} has several .gguf files; leave only the one to convert", src.display()),
+        (files, _) => TensorFiles::open(files)?,
+    };
 
     let mut extra = vec![];
     for name in [text::TOKENIZER, text::TOKENIZER_CONFIG, text::CHAT_TEMPLATE, text::GENERATION_CONFIG] {

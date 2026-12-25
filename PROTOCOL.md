@@ -89,6 +89,7 @@ if it has to.
 | `priority` | 0 | Higher goes first |
 | `deadline_ms` | none | Stop after this long and keep what was written |
 | `loops` | model's own | Passes, for looped models |
+| `template` | none | Options for the model's chat template, for use with `messages`: `{"enable_thinking": false}`. Which ones exist depends on the model. With a `format`, `enable_thinking` is false unless you set it, because a reply in a fixed format has no room for thinking |
 
 ### Formats
 

@@ -5,7 +5,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 layout(local_size_x = 64) in;
-layout(push_constant) uniform P { uint width, stride, d, dims; };
+layout(push_constant) uniform P { uint width, stride, d, dims, pairs; }; // only the first pairs are rotated
 layout(binding = 0) readonly buffer X { float x[]; };
 layout(binding = 1) readonly buffer R { vec2 table[]; };
 layout(binding = 2) readonly buffer T { Token tokens[]; };
@@ -16,7 +16,7 @@ void main() {
     if (j >= width) return;
     uint i = n * stride + j;
     float v = x[i];
-    if (c < dims) {
+    if (c < dims && c % h < pairs) {
         vec2 r = table[tokens[n].pos * h + c % h];
         v = c < h ? v * r.x - x[i + h] * r.y : x[i - h] * r.y + v * r.x;
     }

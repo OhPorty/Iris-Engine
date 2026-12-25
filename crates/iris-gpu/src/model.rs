@@ -1418,6 +1418,11 @@ impl GpuModel {
                             let push = [(width(*a) / w) as u32, stride(width(*a)) as u32, st];
                             r.run(Shader::GroupDot, false, &[], &[slot(*a), slot(*b), y], &push, w, n)?;
                         }
+                        Op::Gate { gates, x, .. } => {
+                            let g = width(*gates);
+                            let push = [w as u32, g as u32, st, stride(g) as u32, st, 2];
+                            r.run(Shader::Spread, false, &[], &[slot(*gates), slot(*x), y], &push, per4, n)?;
+                        }
                         Op::Merge { x, .. } => {
                             let parts = width(*x) / w;
                             let push = [w as u32, st, stride(width(*x)) as u32, parts as u32];
@@ -1664,9 +1669,9 @@ impl GpuModel {
                             mirrored = None;
                             r.run(Shader::MoeScatter, false, &[], &[c, all(&m.pairs), y], &[w as u32, st, k], per4, n)?;
                         }
-                        Op::Rope { x, head_dim, dims, theta, .. } => {
+                        Op::Rope { x, head_dim, dims, pairs, theta, .. } => {
                             let table = (ropes[&(*dims, theta.to_bits())].raw, 0);
-                            let push = [w as u32, st, *head_dim as u32, *dims as u32];
+                            let push = [w as u32, st, *head_dim as u32, *dims as u32, *pairs as u32];
                             r.run(Shader::Rope, false, &[], &[slot(*x), table, tokens, y], &push, w.div_ceil(64), n)?;
                         }
                         Op::Attention { q, k, v, state, spec, index, .. } => {
@@ -1739,8 +1744,18 @@ impl GpuModel {
                             };
                             for (shader, (list, count)) in kinds {
                                 if count > 0 {
-                                    let push =
-                                        [st, spec.heads as u32, kh, ctx, base, list as u32, f(spec.scale), each, top];
+                                    let push = [
+                                        st,
+                                        spec.heads as u32,
+                                        kh,
+                                        ctx,
+                                        base,
+                                        list as u32,
+                                        f(spec.scale),
+                                        each,
+                                        top,
+                                        spec.window.unwrap_or(0) as u32,
+                                    ];
                                     let group = attention_group(gpu, d);
                                     r.run(shader, false, &[d, group, block], &binds, &push, spec.heads, count)?;
                                 }

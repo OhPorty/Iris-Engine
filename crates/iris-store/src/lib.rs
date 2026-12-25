@@ -10,11 +10,11 @@
 //! Lookup tables come last. They are read row by row from disk and never loaded.
 //!
 //! A file can also carry small named attachments such as the tokenizer, so it is all a server needs.
-mod safetensors;
 mod table;
+mod tensor_files;
 
-pub use safetensors::SafeTensors;
 pub use table::TableReader;
+pub use tensor_files::TensorFiles;
 
 use anyhow::{Context, Result, ensure};
 use half::f16;

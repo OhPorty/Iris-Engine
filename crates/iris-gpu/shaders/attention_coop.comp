@@ -9,7 +9,7 @@
 #include "common.glsl"
 layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint D = 64; // values per head, a multiple of 16
-layout(push_constant) uniform P { uint stride, heads, kv_heads, ctx, base, list; float scale; uint each, most; };
+layout(push_constant) uniform P { uint stride, heads, kv_heads, ctx, base, list; float scale; uint each, most, window; }; // window: tokens in reach, 0 for all
 layout(binding = 0) readonly buffer Q { float q[]; };
 layout(binding = 1) readonly buffer CK { float16_t k[]; };
 layout(binding = 2) readonly buffer CV { float16_t v[]; };
@@ -55,11 +55,13 @@ void main() {
     float top = -1e30, sum = 0;
     uint seen = t.pos + i + 1; // positions this token may look at
     uint bits = (n + i) * each + 1 + most, tail = BLOCK == 0 ? 0 : seen / max(BLOCK, 1u) * BLOCK;
-    for (uint p0 = 0; p0 < len; p0 += 32) {
+    // The first of these tokens reaches back furthest.
+    uint start = window != 0 && t.pos + 1 > window ? (t.pos + 1 - window) / 32 * 32 : 0;
+    for (uint p0 = start; p0 < len; p0 += 32) {
         uint allowed = 0;
         [[unroll]] for (uint a = 0; a < 16; a++) {
             uint p = p0 + side * 16 + a;
-            bool ok = p < seen;
+            bool ok = p < seen && (window == 0 || p + window >= seen);
             if (BLOCK != 0 && p < tail) ok = (chosen[bits + p / BLOCK / 32] >> (p / BLOCK % 32) & 1) == 1;
             allowed |= uint(ok) << a;
         }

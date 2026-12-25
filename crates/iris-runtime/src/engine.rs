@@ -208,6 +208,10 @@ pub struct Request {
     /// Passes for looped models.
     #[serde(default)]
     pub loops: Option<usize>,
+    /// Options for the model's chat template, such as `enable_thinking`. That one is turned off by itself if
+    /// there is a `format`, which leaves no room for thinking first.
+    #[serde(default)]
+    pub template: serde_json::Map<String, serde_json::Value>,
 }
 
 fn default_max_tokens() -> usize {
@@ -473,7 +477,13 @@ impl Engine {
             Prompt::Messages(_) if r.prefix.is_some() => {
                 Err(anyhow!("`prefix` works with `prompt`; `messages` reuse baked prompts by themselves"))
             }
-            Prompt::Messages(m) => p.text.chat(m, true),
+            Prompt::Messages(m) => {
+                let mut options = r.template.clone();
+                if r.format.is_some() {
+                    options.entry("enable_thinking").or_insert(false.into());
+                }
+                p.text.chat(m, true, &options)
+            }
         };
         tokens.extend(encoded.map_err(invalid)?);
         if r.max_tokens == 0 {
@@ -522,7 +532,7 @@ impl Engine {
             self.shared.prepare(&info).map_err(|e| Error { code: ErrorCode::Internal, message: format!("{e:#}") })?;
         let tokens = match prompt {
             Prompt::Prompt(t) => p.text.encode(t, true),
-            Prompt::Messages(m) => p.text.chat(m, false),
+            Prompt::Messages(m) => p.text.chat(m, false, &Default::default()),
         }
         .map_err(invalid)?;
         let work = Work::Bake(name.into());

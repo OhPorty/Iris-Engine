@@ -6,8 +6,8 @@ game for VRAM or frame time. The Unreal plugin will live in its own repository a
 over the network protocol described here.
 
 Status: dense, mixture-of-experts, Engram, looped, linear-attention and sparse-attention models work end to end, from a network request to
-generated text, and may be larger than VRAM. Sliding windows are not built. One real
-model has been run, Qwen2.5-1.5B-Instruct. `spikes/vulkan-kernels` is the original kernel test.
+generated text, and may be larger than VRAM. Two real
+models have been run, Qwen2.5-1.5B-Instruct and LFM3-1.7B. `spikes/vulkan-kernels` is the original kernel test.
 
 ## Decisions
 
@@ -17,7 +17,7 @@ model has been run, Qwen2.5-1.5B-Instruct. `spikes/vulkan-kernels` is the origin
 | GPU | Vulkan 1.3 compute only, through `ash` and our own GLSL shaders | One backend for NVIDIA, AMD and Intel; kernel test shows it can reach the memory limit |
 | CPU | Slow, simple reference backend | Used to check GPU results, not to serve |
 | Models | None included | Developers add their own with the adapter guide |
-| Weights | Safetensors in, converted once to `.iris` | Safetensors is the usual Hugging Face format; `.iris` is laid out for fast loading |
+| Weights | Safetensors or 8/16-bit GGUF in, converted once to `.iris` | Those are the usual formats on Hugging Face; `.iris` is laid out for fast loading |
 | Scale | Batching from the start | A single-player game is a batch of one; an MMO adds servers |
 | License | MIT OR Apache-2.0 | Commercial and closed-source use allowed; Apache adds a patent grant |
 
@@ -27,7 +27,7 @@ model has been run, Qwen2.5-1.5B-Instruct. `spikes/vulkan-kernels` is the origin
 iris-server    working   HTTP and WebSocket, access token, command line
 iris-runtime   working   model lifecycle, scheduler, prompt cache, constrained decoding, converter
 iris-model     working   adapter API, block library, plan builder
-iris-store     working   .iris files, quantization, safetensors reading, on-disk lookup tables
+iris-store     working   .iris files, quantization, safetensors and GGUF reading, on-disk lookup tables
 iris-gpu       working   Vulkan device, memory, kernels, executor
 iris-cpu       working   reference backend
 iris-testkit   working   conformance tests and benchmark
@@ -343,7 +343,7 @@ the fastest choice per GPU and driver.
 1. **Kernel test:** done, except for a run on real AMD hardware.
 2. **Dense path:** done, and checked against a real model.
 3. **First usable server:** done.
-4. **MoE, Engram, looping, linear attention, models larger than VRAM:** done. Sparse attention: done. Remaining: sliding windows, early exit, last-loop
+4. **MoE, Engram, looping, linear attention, models larger than VRAM:** done. Sparse attention and sliding windows: done. Remaining: early exit, last-loop
    caching, and running spilled dense layers on the CPU.
 5. **Release:** cloud container, benchmarks, AMD testing.
 

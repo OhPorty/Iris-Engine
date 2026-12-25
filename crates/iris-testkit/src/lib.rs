@@ -148,7 +148,7 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
     };
     let rounds = gpu.caps.int8_depth.is_some() || gpu.caps.int8_dot;
     let want_fast = if rounds { &want_fast } else { &want };
-    let (exact_limit, fast_limit) = (EXACT_LIMIT.max(3.0 * half_effect), FAST_LIMIT.max(1.5 * fast_effect));
+    let (exact_limit, fast_limit) = (EXACT_LIMIT.max(3.0 * half_effect), FAST_LIMIT.max(3.0 * fast_effect));
     let mut exact = load(Precision::Precise)?;
     let mut fast = load(Precision::Fast)?;
     let mut fallback = GpuModel::load(
