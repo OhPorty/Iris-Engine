@@ -473,3 +473,56 @@ fn long_sequences_can_be_cut_back() {
         }
     })
 }
+
+/// Long histories take other paths than the short ones used elsewhere: single tokens' attention is split into parts.
+#[test]
+fn long_histories_agree() {
+    on_gpu(|| {
+        let mut b = PlanBuilder::new(301);
+        let mut x = b.embed("embed", 96);
+        // Heads that share keys in twos, in threes and not at all, sizes with and without matrix hardware, a window that
+        // is long enough to be split, and sparse attention.
+        let sparse = blocks::Sparse { heads: 2, dim: 32, block: 16, budget: 64, eps: 1e-6 };
+        let kinds = [(4, 2, 16, None), (6, 2, 80, None), (4, 4, 24, None), (8, 2, 64, Some(1100)), (4, 1, 32, None)];
+        for (i, (heads, kv_heads, head_dim, window)) in kinds.into_iter().enumerate() {
+            let a = blocks::RotaryAttention {
+                heads,
+                kv_heads,
+                head_dim,
+                theta: 1e4,
+                window,
+                sparse: (i == 4).then_some(sparse),
+                ..Default::default()
+            };
+            let h = b.rms_norm(x, &format!("{i}.n"), 1e-6);
+            let h = blocks::rotary_attention(&mut b, h, &format!("{i}.attn"), &a);
+            x = b.add(x, h);
+        }
+        let x = b.outputs(x);
+        let logits = b.linear(x, "embed", 301);
+        let plan = b.finish(logits).unwrap();
+        let file = Temp::new("long");
+        random_weights(&plan, &file.0, Format::Q8, 5).unwrap();
+        let store = Store::open(&file.0).unwrap();
+        let (ctx, n) = (1600, 1500);
+        let tokens: Vec<_> = (0..n)
+            .map(|p| Token { id: (p * 31 + p * p) % 301, seq: 1, pos: p, logits: p + 20 >= n || p % 100 == 0 })
+            .collect();
+        let want = CpuModel::load(plan.clone(), &store, 2, ctx).unwrap().forward(&tokens, None).unwrap();
+        for gpu in gpus() {
+            for matrix_hardware in [true, false] {
+                let opt =
+                    Options { seqs: 2, ctx, precision: Precision::Precise, matrix_hardware, ..Default::default() };
+                let mut m = GpuModel::load(&gpu, plan.clone(), &store, opt).unwrap();
+                let got = m.forward(&tokens, None).unwrap();
+                let d = difference(&want, &got);
+                assert!(d < EXACT_LIMIT, "{}, matrices {matrix_hardware}: {d}", gpu.caps.name);
+                // One at a time, where parts are joined.
+                let last = tokens.len() - 20;
+                let one: Vec<_> = tokens[last..].iter().flat_map(|t| m.forward(&[*t], None).unwrap()).collect();
+                let d = difference(&want[want.len() - 20..], &one);
+                assert!(d < EXACT_LIMIT, "{}, matrices {matrix_hardware}, single tokens: {d}", gpu.caps.name);
+            }
+        }
+    })
+}

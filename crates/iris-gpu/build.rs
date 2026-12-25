@@ -33,6 +33,7 @@ const SHADERS: &[&str] = &[
     "cache_write",
     "attention",
     "attention_coop",
+    "attention_join",
     "gather",
     "quantize",
 ];

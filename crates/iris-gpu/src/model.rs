@@ -81,6 +81,7 @@ enum Shader {
     CacheWrite,
     Attention,
     AttentionCoop,
+    AttentionJoin,
     Gather,
     Quantize,
     ToHalf,
@@ -130,6 +131,7 @@ impl Shader {
             | Shader::Rope => &[3],
             Shader::Map | Shader::RmsNorm | Shader::CacheWrite | Shader::Gather => &[2],
             Shader::Attention | Shader::AttentionCoop => &[4],
+            Shader::AttentionJoin => &[2],
             Shader::Quantize | Shader::MoeRoute => &[1, 2],
             Shader::MoeInt8 | Shader::MoeHalf | Shader::MoeDot | Shader::MoePlain => &[3],
             Shader::SpillInt8 | Shader::SpillHalf | Shader::SpillDot | Shader::SpillPlain => &[3],
@@ -171,6 +173,7 @@ impl Shader {
             (Shader::CacheWrite, _) => spv!("cache_write"),
             (Shader::Attention, _) => spv!("attention"),
             (Shader::AttentionCoop, _) => spv!("attention_coop"),
+            (Shader::AttentionJoin, _) => spv!("attention_join"),
             (Shader::Gather, _) => spv!("gather"),
             (Shader::Quantize, _) => spv!("quantize"),
             (Shader::MoeInt8, false) => spv!("matmul_int88x"),
@@ -241,6 +244,8 @@ pub struct GpuModel {
     expert_caches: HashMap<usize, Buffer>,
     /// Spilled matrices are copied here in turn to process several tokens.
     scratch: Vec<Buffer>,
+    /// Attention computed in parts.
+    parts: Buffer,
     /// Blocks picked by sparse attention and their scores, for the layer being computed.
     chosen: Option<(Buffer, Buffer)>,
     spilled: u64,
@@ -284,6 +289,8 @@ struct Shape {
     /// Sequences in the batch; only counted for models that process them one by one.
     seqs: usize,
     outputs: usize,
+    /// Whether a token processed singly has a long history.
+    long: bool,
     loops: Option<usize>,
     profiling: bool,
 }
@@ -314,6 +321,10 @@ fn cache_len(ctx: usize) -> usize {
 /// How many tokens can be cut off a sequence of a model with convolutions. Keeping their whole history would
 /// take more memory than attention does.
 const REWIND: usize = 4096;
+
+/// History from which single tokens' attention is worth splitting, and how many workgroups to split it into.
+const LONG: usize = 1024;
+const SPLIT_GROUPS: usize = 128;
 
 /// Positions a convolution's cache holds: what it can reach, plus what may be cut off if sequences can be rewound.
 fn conv_keep(plan: &Plan, reach: usize, ctx: usize) -> usize {
@@ -360,6 +371,14 @@ fn state_bytes(plan: &Plan, kind: StateKind, ctx: usize) -> (usize, usize) {
 fn attention_group(gpu: &Gpu, head_dim: u32) -> u32 {
     let shared = |l: u32| l * (8 + 1 + 2) * 4 + l * 2 * head_dim.div_ceil(64) * 16;
     [256, 128].into_iter().find(|&l| l <= gpu.caps.max_group && shared(l) <= gpu.caps.max_shared).unwrap_or(64)
+}
+
+/// How many of the heads that share keys and values one workgroup computes: two if they fit. Reading the cache once
+/// for more heads saves little and leaves parts of the GPU idle.
+fn heads_together(gpu: &Gpu, sharing: usize, head_dim: u32) -> usize {
+    let shared = 2 * (256 * 2 + 512 * 4 + 512 * 2 + 256 * 4 + 32 * 4);
+    let fits = head_dim % 16 != 0 || (64 <= gpu.caps.max_group && shared <= gpu.caps.max_shared);
+    if sharing.is_multiple_of(2) && fits { 2 } else { 1 }
 }
 
 fn f(v: f32) -> u32 {
@@ -740,6 +759,11 @@ impl GpuModel {
                 widest = widest.max(plan.widths[x.0]);
             }
         }
+        let parts = plan.ops.iter().filter_map(|op| match op {
+            Op::Attention { spec, .. } => Some(SPLIT_GROUPS * spec.heads / spec.kv_heads * (spec.head_dim + 4) * 4),
+            _ => None,
+        });
+        let parts = parts.max().unwrap_or(0);
         let (mut chosen, mut most_blocks) = (0, 0);
         for op in &plan.ops {
             if let Op::Attention { index: Some(i), .. } = op {
@@ -779,6 +803,7 @@ impl GpuModel {
         let mut m = GpuModel {
             expert_caches: HashMap::new(),
             scratch: vec![],
+            parts: buf(parts)?,
             chosen: match chosen {
                 0 => None,
                 _ => Some((buf(batch * chosen * 4)?, buf(batch * most_blocks * 4)?)),
@@ -845,9 +870,10 @@ impl GpuModel {
             let tokens = runs * 16 + singles;
             let (runs, singles) = if matrix { (runs, singles) } else { (0, tokens) };
             // Asking for as many logits as tokens covers the output layer's batched kernels too.
-            for outputs in [1, tokens] {
+            for (outputs, long) in [(1, false), (tokens, false), (1, true)] {
+                let long = long && singles > 0 && self.opt.ctx > LONG;
                 let seqs = !self.plan.rewindable() as usize;
-                let shape = Shape { tokens, runs, singles, seqs, outputs, loops: None, profiling: false };
+                let shape = Shape { tokens, runs, singles, seqs, outputs, long, loops: None, profiling: false };
                 if !self.recorded.contains_key(&shape) {
                     self.record(shape)?;
                 }
@@ -1070,7 +1096,8 @@ impl GpuModel {
                 let at = (pass * self.opt.seqs + seq) as u64 * step;
                 match s.kind {
                     StateKind::Attention { kv_heads, head_dim } => {
-                        let used = (len * head_dim * 2) as u64;
+                        // Positions are stored in blocks of 16; see cache_write.comp.
+                        let used = (len.next_multiple_of(16) * head_dim * 2) as u64;
                         for h in 0..kv_heads as u64 {
                             let at = at + h * step / kv_heads as u64;
                             out.extend([(k.raw, at, used), (v.raw, at, used)]);
@@ -1254,6 +1281,7 @@ impl GpuModel {
             singles: singles.len(),
             seqs: if plan_rewindable { 0 } else { groups.len() },
             outputs: outputs as usize,
+            long: singles.iter().any(|&i| batch[i as usize].pos as usize >= LONG),
             loops,
             profiling: self.timer.is_some(),
         };
@@ -1803,7 +1831,7 @@ impl GpuModel {
                             };
                             for (shader, (list, count)) in kinds {
                                 if count > 0 {
-                                    let push = [
+                                    let mut push = [
                                         st,
                                         spec.heads as u32,
                                         kh,
@@ -1814,9 +1842,35 @@ impl GpuModel {
                                         each,
                                         top,
                                         spec.window.unwrap_or(0) as u32,
+                                        1,
                                     ];
                                     let group = attention_group(gpu, d);
-                                    r.run(shader, false, &[d, group, block], &binds, &push, spec.heads, count)?;
+                                    let pair = heads_together(gpu, spec.heads / spec.kv_heads, d);
+                                    let far = shape.long && spec.window.is_none_or(|w| w >= LONG);
+                                    let splits = match shader {
+                                        Shader::Attention if far => {
+                                            (SPLIT_GROUPS / (spec.heads / pair * count)).clamp(1, 16)
+                                        }
+                                        _ => 1,
+                                    };
+                                    let single = shader == Shader::Attention && splits == 1;
+                                    let together = if single { 1 } else { pair };
+                                    let groups = spec.heads / together;
+                                    let spec_const = match shader {
+                                        Shader::AttentionCoop => [d, group, block, 32 * together as u32],
+                                        _ => [d, group, block, together as u32],
+                                    };
+                                    if splits > 1 {
+                                        push[10] = splits as u32;
+                                        let mut binds = binds.clone();
+                                        binds[4] = (self.parts.raw, 0);
+                                        r.run(shader, false, &spec_const, &binds, &push, groups * splits, count)?;
+                                        let push = [st, spec.heads as u32, list as u32, splits as u32];
+                                        let binds = [(self.parts.raw, 0), tokens, y];
+                                        r.run(Shader::AttentionJoin, false, &[d], &binds, &push, spec.heads, count)?;
+                                    } else {
+                                        r.run(shader, false, &spec_const, &binds, &push, groups, count)?;
+                                    }
                                 }
                             }
                         }

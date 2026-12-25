@@ -1,0 +1,26 @@
+#version 460
+// Puts the parts of a long conversation's attention together: see attention.comp. One (head, token) per workgroup.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint D = 64;
+layout(push_constant) uniform P { uint stride, heads, list, splits; };
+struct Token { uint id, seq, pos, row, first, count, a, b; };
+layout(binding = 0) readonly buffer In { vec4 parts[]; };
+layout(binding = 1) readonly buffer T { Token tokens[]; };
+layout(binding = 2) writeonly buffer Y { vec4 y[]; };
+
+void main() {
+    uint h = gl_WorkGroupID.x, i = gl_WorkGroupID.y, n = tokens[list + i].id;
+    uint size = D / 4 + 1, from = (i * heads + h) * splits * size;
+    float best = -1e30, sum = 0;
+    for (uint p = 0; p < splits; p++) best = max(best, parts[from + (p + 1) * size - 1].y);
+    for (uint p = 0; p < splits; p++) {
+        vec4 last = parts[from + (p + 1) * size - 1];
+        sum += last.x * exp(max(last.y - best, -80.0));
+    }
+    for (uint c = gl_LocalInvocationIndex; c < D / 4; c += 64) {
+        vec4 a = vec4(0);
+        for (uint p = 0; p < splits; p++)
+            a += parts[from + p * size + c] * exp(max(parts[from + (p + 1) * size - 1].y - best, -80.0));
+        y[(n * stride + h * D) / 4 + c] = a / sum;
+    }
+}

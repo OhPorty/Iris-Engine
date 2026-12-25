@@ -1,14 +1,18 @@
 #version 460
-// Attention for one (head, token) per workgroup.
-// Reads the cache once, L positions at a time. The softmax is computed as it goes: when a higher
-// score appears, everything accumulated so far is scaled down to match.
+// Attention for one token per workgroup, and for N heads that share keys and values, so those are read only once.
+// Reads the cache once, L positions at a time. The softmax is computed as it goes: when a higher score appears,
+// everything accumulated so far is scaled down to match. Eight invocations in a row work on the same positions, each on
+// its own part of the values. Long conversations are cut into parts that run at the same time; attention_join.comp puts
+// them together.
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #include "common.glsl"
 layout(local_size_x_id = 1) in;
 layout(constant_id = 1) const uint L = 64; // workgroup size, a multiple of 64
+layout(constant_id = 3) const uint N = 1; // heads per workgroup
 layout(constant_id = 0) const uint D = 64; // values per head, a multiple of 8
-layout(push_constant) uniform P { uint stride, heads, kv_heads, ctx, base, list; float scale; uint each, most, window; }; // window: tokens in reach, 0 for all
+layout(push_constant) uniform P { uint stride, heads, kv_heads, ctx, base, list; float scale; uint each, most, window, splits; }; // window: tokens in reach, 0 for all
 layout(binding = 0) readonly buffer Q { vec4 q[]; };
 layout(binding = 1) readonly buffer CK { uvec4 k[]; }; // 8 packed f16 each
 layout(binding = 2) readonly buffer CV { uvec4 v[]; };
@@ -19,9 +23,7 @@ layout(constant_id = 2) const uint BLOCK = 0;
 layout(binding = 5) readonly buffer Se { uint chosen[]; };
 
 const uint J = (D / 8 + 7) / 8; // 8-value chunks handled by each invocation
-shared float part[8 * L];
-shared float score[L];
-shared vec2 group[L];
+shared vec2 group[L / 8 * N];
 shared vec4 total[L * 2 * J];
 
 vec4 lo(uvec4 v) { return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)); }
@@ -32,9 +34,15 @@ uint place(uint p, uint first, uint kept, uint sel, uint pos) {
     return p < kept ? chosen[sel + 1 + p / BLOCK] * BLOCK + p % BLOCK : (pos + 1) / BLOCK * BLOCK + p - kept;
 }
 
+// Where 8 values of a position are: see cache_write.comp.
+uint cached(uint at, uint c) {
+    return D % 16 == 0 ? at / 16 * 2 * D + c / 2 * 32 + at % 16 * 2 + c % 2 : at * (D / 8) + c;
+}
+
 void main() {
-    uint id = gl_LocalInvocationIndex, lane = id % 8, slice = id / 8;
-    uint h = gl_WorkGroupID.x, n = tokens[list + gl_WorkGroupID.y].id;
+    uint id = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID, lane = id % 8, slice = id / 8;
+    uint part = gl_WorkGroupID.x / (heads / N);
+    uint h = gl_WorkGroupID.x % (heads / N) * N, n = tokens[list + gl_WorkGroupID.y].id;
     Token t = tokens[n];
     uint len = t.pos + 1, kept = 0, sel = n * each, first = 0;
     if (window != 0 && len > window) {
@@ -46,80 +54,113 @@ void main() {
         kept = chosen[sel] * BLOCK;
         len = kept + (t.pos + 1) % BLOCK;
     }
+    uint from = 0, to = len;
+    if (splits > 1) {
+        uint size = (len + splits * L - 1) / (splits * L) * L;
+        from = part * size;
+        to = min(len, from + size);
+    }
     uint c0 = ((base + t.seq) * kv_heads + h * kv_heads / heads) * ctx * (D / 8);
     uint q0 = (n * stride + h * D) / 4;
 
-    vec4 mine[2 * J], o[2 * J];
-    [[unroll]] for (uint j = 0; j < J; j++) {
-        uint c = lane + 8 * j;
-        bool used = c < D / 8;
-        mine[2 * j] = used ? q[q0 + 2 * c] : vec4(0);
-        mine[2 * j + 1] = used ? q[q0 + 2 * c + 1] : vec4(0);
-        o[2 * j] = o[2 * j + 1] = vec4(0);
-    }
-    float top = -1e30, sum = 0;
-    for (uint p0 = 0; p0 < len; p0 += L) {
-        [[unroll]] for (uint r = 0; r < 8; r++) {
-            uint p = slice + L / 8 * r;
-            float s = 0;
-            if (p0 + p < len) {
-                uint at = place(p0 + p, first, kept, sel, t.pos);
-                [[unroll]] for (uint j = 0; j < J; j++) {
-                    uint c = lane + 8 * j;
-                    if (c < D / 8) {
-                        uvec4 x = k[c0 + at * (D / 8) + c];
-                        s += dot(mine[2 * j], lo(x)) + dot(mine[2 * j + 1], hi(x));
-                    }
-                }
-            }
-            part[p * 8 + lane] = s;
-        }
-        barrier();
-        float s = 0;
-        [[unroll]] for (uint i = 0; i < 8; i++) s += part[id * 8 + i];
-        s = p0 + id < len ? s * scale : -1e30;
-        float best = subgroupMax(s);
-        if (subgroupElect()) group[gl_SubgroupID].x = best;
-        barrier();
-        best = top;
-        for (uint i = 0; i < gl_NumSubgroups; i++) best = max(best, group[i].x);
-        barrier();
-        float e = exp(max(s - best, -80.0));
-        if (p0 + id >= len) e = 0;
-        score[id] = e;
-        float add = subgroupAdd(e);
-        if (subgroupElect()) group[gl_SubgroupID].y = add;
-        barrier();
-        float shrink = exp(max(top - best, -80.0));
-        top = best;
-        sum *= shrink;
-        for (uint i = 0; i < gl_NumSubgroups; i++) sum += group[i].y;
-        [[unroll]] for (uint j = 0; j < 2 * J; j++) o[j] *= shrink;
-        [[unroll]] for (uint r = 0; r < 8; r++) {
-            uint p = slice + L / 8 * r;
-            if (p0 + p < len) {
-                float w = score[p];
-                uint at = place(p0 + p, first, kept, sel, t.pos);
-                [[unroll]] for (uint j = 0; j < J; j++) {
-                    uint c = lane + 8 * j;
-                    if (c < D / 8) {
-                        uvec4 x = v[c0 + at * (D / 8) + c];
-                        o[2 * j] += w * lo(x);
-                        o[2 * j + 1] += w * hi(x);
-                    }
-                }
-            }
-        }
-        barrier();
-    }
-    [[unroll]] for (uint j = 0; j < 2 * J; j++) total[id * 2 * J + j] = o[j];
-    barrier();
-    if (slice == 0) {
+    vec4 mine[N * 2 * J], o[N * 2 * J];
+    [[unroll]] for (uint m = 0; m < N; m++) {
         [[unroll]] for (uint j = 0; j < 2 * J; j++) {
             uint c = (lane + 8 * (j / 2)) * 2 + j % 2;
-            vec4 a = vec4(0);
-            [[unroll]] for (uint i = 0; i < L / 8; i++) a += total[(lane + 8 * i) * 2 * J + j];
-            if (c < D / 4) y[q0 + c] = a / sum;
+            mine[m * 2 * J + j] = c < D / 4 ? q[q0 + m * D / 4 + c] : vec4(0);
+            o[m * 2 * J + j] = vec4(0);
         }
+    }
+    float top[N], sum[N];
+    [[unroll]] for (uint m = 0; m < N; m++) {
+        top[m] = -1e30;
+        sum[m] = 0;
+    }
+    for (uint p0 = from; p0 < to; p0 += L) {
+        float s[N * 8], best[N];
+        [[unroll]] for (uint m = 0; m < N; m++) best[m] = -1e30;
+        [[unroll]] for (uint r = 0; r < 8; r++) {
+            uint p = p0 + slice + L / 8 * r;
+            float d[N];
+            [[unroll]] for (uint m = 0; m < N; m++) d[m] = 0;
+            if (p < to) {
+                uint at = place(p, first, kept, sel, t.pos);
+                [[unroll]] for (uint j = 0; j < J; j++) {
+                    uint c = lane + 8 * j;
+                    if (c < D / 8) {
+                        uvec4 x = k[c0 + cached(at, c)];
+                        vec4 a = lo(x), b = hi(x);
+                        [[unroll]] for (uint m = 0; m < N; m++)
+                            d[m] += dot(mine[(m * J + j) * 2], a) + dot(mine[(m * J + j) * 2 + 1], b);
+                    }
+                }
+            }
+            [[unroll]] for (uint m = 0; m < N; m++) {
+                float v = subgroupClusteredAdd(d[m], 8) * scale;
+                s[m * 8 + r] = p < to ? v : -1e30;
+                best[m] = max(best[m], s[m * 8 + r]);
+            }
+        }
+        [[unroll]] for (uint m = 0; m < N; m++) {
+            best[m] = subgroupMax(best[m]);
+            if (subgroupElect()) group[gl_SubgroupID * N + m].x = best[m];
+        }
+        barrier();
+        float shrink[N];
+        [[unroll]] for (uint m = 0; m < N; m++) {
+            best[m] = top[m];
+            for (uint i = 0; i < gl_NumSubgroups; i++) best[m] = max(best[m], group[i * N + m].x);
+            shrink[m] = exp(max(top[m] - best[m], -80.0));
+            top[m] = best[m];
+            sum[m] *= shrink[m];
+            [[unroll]] for (uint j = 0; j < 2 * J; j++) o[m * 2 * J + j] *= shrink[m];
+            float add = 0;
+            [[unroll]] for (uint r = 0; r < 8; r++) {
+                bool used = p0 + slice + L / 8 * r < to;
+                s[m * 8 + r] = used ? exp(max(s[m * 8 + r] - best[m], -80.0)) : 0;
+                add += s[m * 8 + r];
+            }
+            sum[m] += add; // of this invocation's positions; put together at the end
+        }
+        [[unroll]] for (uint r = 0; r < 8; r++) {
+            uint p = p0 + slice + L / 8 * r;
+            if (p < to) {
+                uint at = place(p, first, kept, sel, t.pos);
+                [[unroll]] for (uint j = 0; j < J; j++) {
+                    uint c = lane + 8 * j;
+                    if (c < D / 8) {
+                        uvec4 x = v[c0 + cached(at, c)];
+                        vec4 a = lo(x), b = hi(x);
+                        [[unroll]] for (uint m = 0; m < N; m++) {
+                            o[(m * J + j) * 2] += s[m * 8 + r] * a;
+                            o[(m * J + j) * 2 + 1] += s[m * 8 + r] * b;
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint m = 0; m < N; m++) {
+        float all = subgroupAdd(lane == 0 ? sum[m] : 0);
+        if (subgroupElect()) group[gl_SubgroupID * N + m].y = all;
+        [[unroll]] for (uint j = 0; j < 2 * J; j++) total[id * 2 * J + j] = o[m * 2 * J + j];
+        barrier();
+        if (slice == 0) {
+            all = 0;
+            for (uint i = 0; i < gl_NumSubgroups; i++) all += group[i * N + m].y;
+            uint out0 = ((gl_WorkGroupID.y * heads + h + m) * splits + part) * (D / 4 + 1);
+            if (splits > 1 && lane == 0) y[out0 + D / 4] = vec4(all, top[m], 0, 0);
+            [[unroll]] for (uint j = 0; j < 2 * J; j++) {
+                uint c = (lane + 8 * (j / 2)) * 2 + j % 2;
+                vec4 a = vec4(0);
+                [[unroll]] for (uint i = 0; i < L / 8; i++) a += total[(lane + 8 * i) * 2 * J + j];
+                if (c < D / 4) {
+                    if (splits > 1) y[out0 + c] = a;
+                    else y[q0 + m * D / 4 + c] = a / all;
+                }
+            }
+        }
+        barrier();
     }
 }

@@ -1,13 +1,16 @@
 #version 460
-// Attention for one head and 16 consecutive tokens of one sequence, on matrix hardware.
+// Attention for 16 consecutive tokens of one sequence, on matrix hardware. Each subgroup computes one head. Heads that
+// share keys and values run side by side in one workgroup, so the cache is fetched from memory once for all of them.
 // Same single-pass softmax as attention.comp, 32 positions at a time.
 #pragma use_vulkan_memory_model
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_basic : require
 #include "common.glsl"
-layout(local_size_x = 32) in;
+layout(local_size_x_id = 3) in;
+layout(constant_id = 3) const uint GROUP = 32; // 32 per head
 layout(constant_id = 0) const uint D = 64; // values per head, a multiple of 16
 layout(push_constant) uniform P { uint stride, heads, kv_heads, ctx, base, list; float scale; uint each, most, window; }; // window: tokens in reach, 0 for all
 layout(binding = 0) readonly buffer Q { float q[]; };
@@ -20,44 +23,117 @@ layout(constant_id = 2) const uint BLOCK = 0;
 layout(binding = 5) readonly buffer Se { uint chosen[]; };
 
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define HALF coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define ROWS gl_CooperativeMatrixLayoutRowMajor
 #define COLS gl_CooperativeMatrixLayoutColumnMajor
 const uint J = D / 16;
 
-shared float16_t in16[16 * D];
-shared float score[16 * 32];
-shared float16_t weight[16 * 32];
-shared float row[256]; // one factor per token, repeated across the row
-shared float half2[32];
+const uint TILES = 2; // tiles between looks at the best score
+const uint S = GROUP / 32;
+shared float16_t in16[S * 256];
+shared float score[S * 16 * 32];
+shared float16_t weight[S * 256 * TILES];
+shared float row[S * 256]; // one factor per token, repeated across the row
+shared float half2[S * 32];
 
 void main() {
-    uint id = gl_LocalInvocationIndex, i = id / 2, side = id % 2; // token row, and which 16 positions
-    uint h = gl_WorkGroupID.x, n = tokens[list + gl_WorkGroupID.y].id;
+    uint id = gl_SubgroupInvocationID, me = gl_SubgroupID, i = id / 2, side = id % 2; // token row, and which 16 positions
+    uint h = gl_WorkGroupID.x * S + me, n = tokens[list + gl_WorkGroupID.y].id;
     Token t = tokens[n];
     uint len = t.pos + 16;
     uint c0 = ((base + t.seq) * kv_heads + h * kv_heads / heads) * ctx * D;
     uint q0 = n * stride + h * D;
 
-    for (uint a = id; a < 16 * D; a += 32) {
-        float v = q[q0 + a / D * stride + a % D];
-        in16[a] = nearest(abs(v)) * float16_t(sign(v));
-    }
-    barrier();
+    uint in0 = me * 256, score0 = me * 512, row0 = me * 256, weight0 = me * 256 * TILES, half0 = me * 32;
     MA qa[J];
     ACC o[J];
+    // One tile at a time: the less shared memory a workgroup takes, the more of them run at once.
     [[unroll]] for (uint j = 0; j < J; j++) {
-        coopMatLoad(qa[j], in16, j * 16, D, ROWS);
+        [[unroll]] for (uint a = 0; a < 8; a++) {
+            uint c = side * 8 + a;
+            float v = q[q0 + i * stride + j * 16 + c];
+            in16[in0 + i * 16 + c] = nearest(abs(v)) * float16_t(sign(v));
+        }
+        barrier();
+        coopMatLoad(qa[j], in16, in0, 16, ROWS);
         o[j] = ACC(0.0);
+        barrier();
     }
-    barrier();
     float top = -1e30, sum = 0;
     uint seen = t.pos + i + 1; // positions this token may look at
     uint bits = (n + i) * each + 1 + most, tail = BLOCK == 0 ? 0 : seen / max(BLOCK, 1u) * BLOCK;
     // The first of these tokens reaches back furthest.
     uint start = window != 0 && t.pos + 1 > window ? (t.pos + 1 - window) / 32 * 32 : 0;
-    for (uint p0 = start; p0 < len; p0 += 32) {
+    // Tiles that every one of these tokens may see in full. Scores stay in matrix registers here: only each token's
+    // best score goes through shared memory, once per TILES tiles.
+    uint inner = BLOCK == 0 ? (t.pos + 1) / (16 * TILES) * (16 * TILES) : 0;
+    uint clear = window != 0 && t.pos + 16 > window ? (t.pos + 16 - window + 31) / 32 * 32 : 0;
+    ACC weights = ACC(0.0), tops;
+    bool any = false;
+    for (uint p0 = start; p0 < len;) {
+        if (p0 >= clear && p0 + 16 * TILES <= inner) {
+            ACC s[TILES], high = ACC(-1e30);
+            [[unroll]] for (uint b = 0; b < TILES; b++) {
+                s[b] = ACC(0.0);
+                [[unroll]] for (uint j = 0; j < J; j++) {
+                    MB kb;
+                    coopMatLoad(kb, k, c0 + (p0 + b * 16) * D + j * 256, 16, COLS);
+                    s[b] = coopMatMulAdd(qa[j], kb, s[b]);
+                }
+                [[unroll]] for (uint a = 0; a < high.length(); a++) {
+                    s[b][a] *= scale;
+                    high[a] = max(high[a], s[b][a]);
+                }
+            }
+            coopMatStore(high, row, row0, 16, ROWS);
+            barrier();
+            float best = -1e30;
+            [[unroll]] for (uint a = 0; a < 8; a++) best = max(best, row[row0 + i * 16 + side * 8 + a]);
+            half2[half0 + id] = best;
+            barrier();
+            best = max(top, max(half2[half0 + i * 2], half2[half0 + i * 2 + 1]));
+            if (!any || subgroupAny(best > top)) {
+                float shrink = exp(max(top - best, -80.0));
+                sum *= shrink;
+                barrier();
+                [[unroll]] for (uint a = 0; a < 8; a++) row[row0 + i * 16 + side * 8 + a] = shrink;
+                barrier();
+                ACC r;
+                coopMatLoad(r, row, row0, 16, ROWS);
+                [[unroll]] for (uint j = 0; j < J; j++) o[j] = o[j] * r;
+                weights = weights * r;
+                barrier();
+                [[unroll]] for (uint a = 0; a < 8; a++) row[row0 + i * 16 + side * 8 + a] = best;
+                barrier();
+                coopMatLoad(tops, row, row0, 16, ROWS);
+                top = best;
+                any = true;
+            }
+            barrier();
+            [[unroll]] for (uint b = 0; b < TILES; b++) {
+                [[unroll]] for (uint a = 0; a < high.length(); a++) s[b][a] = exp(max(s[b][a] - tops[a], -80.0));
+                HALF w = HALF(s[b]);
+                weights = weights + ACC(w);
+                // Vulkan doesn't let a result be used as a factor, so it takes a detour.
+                coopMatStore(w, weight, weight0 + b * 256, 16, ROWS);
+            }
+            barrier();
+            [[unroll]] for (uint b = 0; b < TILES; b++) {
+                MA w;
+                coopMatLoad(w, weight, weight0 + b * 256, 16, ROWS);
+                [[unroll]] for (uint j = 0; j < J; j++) {
+                    MB vb;
+                    coopMatLoad(vb, v, c0 + (p0 + b * 16) * D + j * 256, 16, ROWS);
+                    o[j] = coopMatMulAdd(w, vb, o[j]);
+                }
+            }
+            barrier();
+            p0 += 16 * TILES;
+            continue;
+        }
+        any = false;
         uint allowed = 0;
         [[unroll]] for (uint a = 0; a < 16; a++) {
             uint p = p0 + side * 16 + a;
@@ -65,57 +141,66 @@ void main() {
             if (BLOCK != 0 && p < tail) ok = (chosen[bits + p / BLOCK / 32] >> (p / BLOCK % 32) & 1) == 1;
             allowed |= uint(ok) << a;
         }
-        if (BLOCK != 0 && subgroupAll(allowed == 0)) continue;
+        if (BLOCK != 0 && subgroupAll(allowed == 0)) {
+            p0 += 32;
+            continue;
+        }
         // The cache is allocated in multiples of 32 positions, so whole tiles are always readable.
         [[unroll]] for (uint b = 0; b < 2; b++) {
             ACC s = ACC(0.0);
             [[unroll]] for (uint j = 0; j < J; j++) {
                 MB kb;
-                coopMatLoad(kb, k, c0 + (p0 + b * 16) * D + j * 16, D, COLS);
+                coopMatLoad(kb, k, c0 + (p0 + b * 16) * D + j * 256, 16, COLS);
                 s = coopMatMulAdd(qa[j], kb, s);
             }
-            coopMatStore(s, score, b * 16, 32, ROWS);
+            coopMatStore(s, score, score0 + b * 16, 32, ROWS);
         }
         barrier();
         float s[16], best = -1e30;
         [[unroll]] for (uint a = 0; a < 16; a++) {
             uint p = side * 16 + a;
-            s[a] = (allowed >> a & 1) == 1 ? score[i * 32 + p] * scale : -1e30;
+            s[a] = (allowed >> a & 1) == 1 ? score[score0 + i * 32 + p] * scale : -1e30;
             best = max(best, s[a]);
         }
-        half2[id] = best;
+        half2[half0 + id] = best;
         barrier();
-        best = max(top, max(half2[i * 2], half2[i * 2 + 1]));
+        best = max(top, max(half2[half0 + i * 2], half2[half0 + i * 2 + 1]));
         float shrink = exp(max(top - best, -80.0)), add = 0;
         top = best;
         barrier();
         [[unroll]] for (uint a = 0; a < 16; a++) {
             float e = s[a] > -1e29 ? exp(max(s[a] - best, -80.0)) : 0.0;
-            weight[i * 32 + side * 16 + a] = float16_t(e);
+            weight[weight0 + i * 32 + side * 16 + a] = float16_t(e);
             add += e;
         }
-        half2[id] = add;
-        [[unroll]] for (uint a = 0; a < 8; a++) row[i * 16 + side * 8 + a] = shrink;
+        half2[half0 + id] = add;
+        [[unroll]] for (uint a = 0; a < 8; a++) row[row0 + i * 16 + side * 8 + a] = shrink;
         barrier();
-        sum = sum * shrink + half2[i * 2] + half2[i * 2 + 1];
+        sum = sum * shrink + half2[half0 + i * 2] + half2[half0 + i * 2 + 1];
         ACC r;
         MA w[2];
-        coopMatLoad(r, row, 0, 16, ROWS);
-        coopMatLoad(w[0], weight, 0, 32, ROWS);
-        coopMatLoad(w[1], weight, 16, 32, ROWS);
+        coopMatLoad(r, row, row0, 16, ROWS);
+        coopMatLoad(w[0], weight, weight0, 32, ROWS);
+        coopMatLoad(w[1], weight, weight0 + 16, 32, ROWS);
         [[unroll]] for (uint j = 0; j < J; j++) {
             o[j] = o[j] * r;
+            if (j == 0) weights = weights * r;
             [[unroll]] for (uint b = 0; b < 2; b++) {
                 MB vb;
-                coopMatLoad(vb, v, c0 + (p0 + b * 16) * D + j * 16, D, ROWS);
+                coopMatLoad(vb, v, c0 + (p0 + b * 16) * D + j * 256, 16, ROWS);
                 o[j] = coopMatMulAdd(w[b], vb, o[j]);
             }
         }
         barrier();
+        p0 += 32;
     }
-    [[unroll]] for (uint a = 0; a < 8; a++) row[i * 16 + side * 8 + a] = 1.0 / sum;
+    coopMatStore(weights, row, row0, 16, ROWS);
+    barrier();
+    [[unroll]] for (uint a = 0; a < 16; a++) sum += row[row0 + i * 16 + a];
+    barrier();
+    [[unroll]] for (uint a = 0; a < 8; a++) row[row0 + i * 16 + side * 8 + a] = 1.0 / sum;
     barrier();
     ACC r;
-    coopMatLoad(r, row, 0, 16, ROWS);
+    coopMatLoad(r, row, row0, 16, ROWS);
     [[unroll]] for (uint j = 0; j < J; j++) coopMatStore(o[j] * r, y, q0 + j * 16, stride, ROWS);
 }

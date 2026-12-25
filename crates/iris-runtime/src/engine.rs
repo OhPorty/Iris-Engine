@@ -329,7 +329,7 @@ struct PrefixHeader {
 }
 
 /// Bump when the layout of saved state changes.
-const PREFIX_VERSION: u32 = 2;
+const PREFIX_VERSION: u32 = 3;
 
 struct Shared {
     registry: Registry,
