@@ -5,15 +5,19 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_vote : require
 #include "common.glsl"
 layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint D = 64; // values per head, a multiple of 16
-layout(push_constant) uniform P { uint stride, heads, kv_heads, ctx, base, list; float scale; };
+layout(push_constant) uniform P { uint stride, heads, kv_heads, ctx, base, list; float scale; uint each, most; };
 layout(binding = 0) readonly buffer Q { float q[]; };
 layout(binding = 1) readonly buffer CK { float16_t k[]; };
 layout(binding = 2) readonly buffer CV { float16_t v[]; };
 layout(binding = 3) readonly buffer T { Token tokens[]; };
 layout(binding = 4) writeonly buffer Y { float y[]; };
+layout(constant_id = 2) const uint BLOCK = 0;
+// Sparse attention's choice of blocks, when BLOCK isn't 0: see index_select.comp.
+layout(binding = 5) readonly buffer Se { uint chosen[]; };
 
 #define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
@@ -49,7 +53,17 @@ void main() {
     }
     barrier();
     float top = -1e30, sum = 0;
+    uint seen = t.pos + i + 1; // positions this token may look at
+    uint bits = (n + i) * each + 1 + most, tail = BLOCK == 0 ? 0 : seen / max(BLOCK, 1u) * BLOCK;
     for (uint p0 = 0; p0 < len; p0 += 32) {
+        uint allowed = 0;
+        [[unroll]] for (uint a = 0; a < 16; a++) {
+            uint p = p0 + side * 16 + a;
+            bool ok = p < seen;
+            if (BLOCK != 0 && p < tail) ok = (chosen[bits + p / BLOCK / 32] >> (p / BLOCK % 32) & 1) == 1;
+            allowed |= uint(ok) << a;
+        }
+        if (BLOCK != 0 && subgroupAll(allowed == 0)) continue;
         // The cache is allocated in multiples of 32 positions, so whole tiles are always readable.
         [[unroll]] for (uint b = 0; b < 2; b++) {
             ACC s = ACC(0.0);
@@ -61,11 +75,10 @@ void main() {
             coopMatStore(s, score, b * 16, 32, ROWS);
         }
         barrier();
-        uint seen = t.pos + i + 1; // positions this token may look at
         float s[16], best = -1e30;
         [[unroll]] for (uint a = 0; a < 16; a++) {
             uint p = side * 16 + a;
-            s[a] = p0 + p < seen ? score[i * 32 + p] * scale : -1e30;
+            s[a] = (allowed >> a & 1) == 1 ? score[i * 32 + p] * scale : -1e30;
             best = max(best, s[a]);
         }
         half2[id] = best;

@@ -318,20 +318,34 @@ pub fn engram(
     picker: NgramPicker,
     eps: f32,
 ) -> Value {
+    engram_at(b, x, "ple", streams, rows, cols, picker, eps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn engram_at(
+    b: &mut PlanBuilder,
+    x: Value,
+    prefix: &str,
+    streams: usize,
+    rows: usize,
+    cols: usize,
+    picker: NgramPicker,
+    eps: f32,
+) -> Value {
     let (width, lengths) = (b.width(x), picker.sizes.len() / picker.heads);
     let group = width / streams;
-    let e = b.lookup("ple.table", rows, cols, picker.sizes.len(), lengths + 1, Arc::new(picker));
-    let key = b.linear(e, "ple.key_proj.weight", width);
-    let key = b.grouped_rms_norm(key, "ple.norm_key.weight", group, false, eps);
-    let value = b.linear(e, "ple.value_proj.weight", group);
-    let query = b.grouped_rms_norm(x, "ple.norm_query.weight", group, false, eps);
+    let e = b.lookup(&format!("{prefix}.table"), rows, cols, picker.sizes.len(), lengths + 1, Arc::new(picker));
+    let key = b.linear(e, &format!("{prefix}.key_proj.weight"), width);
+    let key = b.grouped_rms_norm(key, &format!("{prefix}.norm_key.weight"), group, false, eps);
+    let value = b.linear(e, &format!("{prefix}.value_proj.weight"), group);
+    let query = b.grouped_rms_norm(x, &format!("{prefix}.norm_query.weight"), group, false, eps);
     let gate = b.group_dot(key, query, streams);
     let gate = b.scale(gate, 1.0 / (group as f32).sqrt());
     let gate = b.unary(Unary::SignedSqrt, gate);
     let gate = b.unary(Unary::Sigmoid, gate);
     let gated = b.spread(gate, value);
-    let y = b.grouped_rms_norm(gated, "ple.norm_conv.weight", group, false, eps);
-    let y = b.conv(y, "ple.conv1d.weight", 4, lengths + 1);
+    let y = b.grouped_rms_norm(gated, &format!("{prefix}.norm_conv.weight"), group, false, eps);
+    let y = b.conv(y, &format!("{prefix}.conv1d.weight"), 4, lengths + 1);
     let y = b.unary(Unary::Silu, y);
     b.add(gated, y)
 }
@@ -391,6 +405,115 @@ impl Adapter for ExampleHybrid {
         let x = b.outputs(x);
         let x = norm(&mut b, x, "model.norm.weight");
         let logits = b.linear(x, "lm_head.weight", size(config, "vocab_size")?);
+        b.finish(logits)
+    }
+}
+
+/// Everything at once, wired like the largest published hybrids: parallel residual streams, linear and
+/// sparse attention, experts with a shared one beside them, and an n-gram table on disk.
+pub struct ExampleCombined;
+impl Adapter for ExampleCombined {
+    fn plan(&self, config: &Json) -> Result<Plan> {
+        let c = |key: &str| size(config, key);
+        let (width, eps) = (c("hidden_size")?, number(config, "rms_norm_eps")? as f32);
+        let (streams, rank, head_dim) = (c("hc_count")?, c("hc_lowrank")?, c("head_dim")?);
+        let attention = blocks::RotaryAttention {
+            heads: c("num_attention_heads")?,
+            kv_heads: c("num_key_value_heads")?,
+            head_dim,
+            theta: number(config, "rope_theta")? as f32,
+            qk_norm: Some(eps),
+            rotary_dims: Some((head_dim as f64 * number(config, "partial_rotary_factor")?) as usize),
+            gated: true,
+            sparse: Some(blocks::Sparse {
+                heads: c("indexer_n_heads")?,
+                dim: c("indexer_head_dim")?,
+                block: c("indexer_compress_ratio")?,
+                budget: c("indexer_budget")?,
+                eps,
+            }),
+            ..Default::default()
+        };
+        let linear = DeltaNet {
+            key_heads: c("linear_num_key_heads")?,
+            value_heads: c("linear_num_value_heads")?,
+            key_dim: c("linear_key_head_dim")?,
+            value_dim: c("linear_value_head_dim")?,
+        };
+        let experts = Moe {
+            experts: c("num_experts")?,
+            top_k: c("num_experts_per_tok")?,
+            hidden: c("moe_intermediate_size")?,
+            f: Unary::Silu,
+            score: Score::Softmax,
+            normalize: config["norm_topk_prob"].as_bool().context("config has no norm_topk_prob")?,
+        };
+        let types = config["layer_types"].as_array().context("config has no layer_types")?;
+        let table_layer = c("ple_layer")?;
+
+        // Mixes the streams into one input. Also returns how strongly each stream takes up the result.
+        let mix = |b: &mut PlanBuilder, x, prefix: &str, inject: bool| {
+            let name = |n: &str| format!("{prefix}.{n}.weight");
+            let normed = b.grouped_rms_norm(x, &name("hc_norm"), width, false, eps);
+            b.adjust(&name("hc_norm"), Adjust::Add(1.0));
+            let w = b.linear(normed, &name("input_mix_weight_down"), rank);
+            let w = b.scale(w, 1.0 / streams as f32);
+            let w = b.unary(Unary::Silu, w);
+            let w = b.linear(w, &name("input_mix_weight_up"), streams * width);
+            let w = b.unary(Unary::Sigmoid, w);
+            let mixed = b.mul(w, normed);
+            let mixed = b.merge(mixed, streams);
+            let mixed = b.scale(mixed, 1.0 / streams as f32);
+            let strength = inject.then(|| {
+                let s = b.linear(normed, &name("block_inject_weight"), streams);
+                let s = b.scale(s, 1.0 / streams as f32);
+                let s = b.unary(Unary::Sigmoid, s);
+                b.scale(s, 2.0)
+            });
+            (mixed, strength)
+        };
+
+        let mut b = PlanBuilder::new(c("vocab_size")?);
+        let x = b.embed("model.embed_tokens.weight", width);
+        let mut x = b.repeat_values(x, streams);
+        for (i, kind) in types.iter().enumerate() {
+            let p = format!("model.layers.{i}");
+            if i == table_layer {
+                let picker: NgramPicker = serde_json::from_value(config["ngram"].clone())?;
+                let (rows, cols) = (c("table_rows")?, c("table_cols")?);
+                let y = engram_at(&mut b, x, &format!("{p}.ple"), streams, rows, cols, picker, eps);
+                for n in ["norm_key", "norm_query", "norm_conv"] {
+                    b.adjust(&format!("{p}.ple.{n}.weight"), Adjust::Add(1.0));
+                }
+                x = b.add(x, y);
+            }
+            let (h, strength) = mix(&mut b, x, &format!("{p}.attn_hyper_connection"), true);
+            let h = if kind == "linear_attention" {
+                let kernel = c("linear_conv_kernel_dim")?;
+                blocks::gated_delta_net(&mut b, h, &format!("{p}.linear_attn"), linear, kernel, eps)
+            } else {
+                let h = blocks::rotary_attention(&mut b, h, &format!("{p}.self_attn"), &attention);
+                for n in ["q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm"] {
+                    b.adjust(&format!("{p}.self_attn.{n}.weight"), Adjust::Add(1.0));
+                }
+                h
+            };
+            let h = b.spread(strength.unwrap(), h);
+            x = b.add(x, h);
+            let (h, strength) = mix(&mut b, x, &format!("{p}.mlp_hyper_connection"), true);
+            let y = blocks::moe(&mut b, h, &format!("{p}.mlp"), experts);
+            let hidden = c("shared_expert_intermediate_size")?;
+            let shared = blocks::gated_ffn(&mut b, h, &format!("{p}.mlp.shared_expert"), hidden, Unary::Silu);
+            let gate = b.linear(h, &format!("{p}.mlp.shared_expert_gate.weight"), 1);
+            let gate = b.unary(Unary::Sigmoid, gate);
+            let shared = b.spread(gate, shared);
+            let y = b.add(y, shared);
+            let y = b.spread(strength.unwrap(), y);
+            x = b.add(x, y);
+        }
+        let x = b.outputs(x);
+        let (x, _) = mix(&mut b, x, "model.hyper_connection_mixer", false);
+        let logits = b.linear(x, "lm_head.weight", c("vocab_size")?);
         b.finish(logits)
     }
 }

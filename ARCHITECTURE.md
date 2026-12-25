@@ -5,7 +5,7 @@ machine from the game (LAN in development, cloud in production), so it never com
 game for VRAM or frame time. The Unreal plugin will live in its own repository and talk to Iris
 over the network protocol described here.
 
-Status: dense, mixture-of-experts, Engram, looped and linear-attention models work end to end, from a network request to
+Status: dense, mixture-of-experts, Engram, looped, linear-attention and sparse-attention models work end to end, from a network request to
 generated text, and may be larger than VRAM. Sliding windows are not built. No real model has been run yet. `spikes/vulkan-kernels` is the original kernel test.
 
 ## Decisions
@@ -56,7 +56,7 @@ fn build(cfg: &Config, b: &mut PlanBuilder) {
 }
 ```
 
-Blocks expand into about 17 simple operations (`Op`), which are all a backend has to implement. Values that are
+Blocks expand into about 18 simple operations (`Op`), which are all a backend has to implement. Values that are
 never needed at the same time share a buffer. The commands for each batch shape are recorded once and replayed, so
 a decode step costs the CPU almost nothing. A `CustomBlock` trait for layers the library doesn't have is planned.
 
@@ -105,6 +105,13 @@ it needed its rows, enough for an uncached 2-4 ms read, but layer 1 had only 0.3
 columns never interact, so every column is one GPU thread that goes through a sequence's tokens in order. Decode speed hardly
 depends on the length of the conversation. Because errors carry over from token to token, the few numbers that control how
 much is forgotten are computed from unrounded inputs, and by default the whole model runs in precise mode.
+
+**Sparse attention.** Tokens are grouped into blocks, each with one averaged key. A new token scores all earlier blocks and attends
+only to the best, up to a budget, plus everything after the last complete block. Single tokens read just the chosen blocks. For
+prompts, 16 tokens are computed together, and a stretch is skipped only if none of them chose it, so prompts gain less. Block scores
+can tie, because negative ones count as zero; the earliest block then wins.
+
+**Parallel residual streams** (hyper-connections) need nothing special: a value can be repeated, gated per stream, and merged.
 
 **Looping.** Loop count is a request setting and part of every cache key. KV is kept per loop by
 default. An adapter may opt in to keeping only the last loop's KV while decoding: with Ouro this
@@ -235,6 +242,10 @@ prefill from 2,360 to 1,675. With 0.98 GB, 10 and 1,370.
 **Hybrid:** `bench q8 hybrid`, 16 layers of which 12 use linear attention, 1.16 billion weights, in precise mode: 121 tokens/s decode
 near the start and 118 after 2,560 tokens, 2,620 prefill.
 
+**Sparse attention:** `bench q8 long sparse`, the dense model with a budget of 512 tokens, at 16,000 tokens of context: 70 tokens/s
+decode against 42 with full attention, and 1,220 against 930 prefill. On short contexts choosing blocks only costs time: 77 against
+96. The choices of a random model are scattered, so real prompts may gain more.
+
 **Precise mode** on the dense model: 1,860 tokens/s prefill instead of 2,390. Decoding one sequence is unchanged.
 
 **Engram:** `bench q8 engram`, the dense model plus an 8.7 GB table read by its third layer, 16 rows of 128 values per
@@ -264,8 +275,9 @@ token per character, so real models need several times fewer tokens for the same
 
 ## Correctness
 
-- **Against published code:** the CPU backend matches Hugging Face `transformers` within 4 parts in 100,000 on four tiny random
-  models: a Llama-style decoder, a Qwen3-style MoE, Qwen4's n-gram memory layer, and a Qwen3.5-style hybrid.
+- **Against published code:** the CPU backend matches Hugging Face `transformers` within 4 parts in 100,000 on five tiny random
+  models: a Llama-style decoder, a Qwen3-style MoE, Qwen4's n-gram memory layer, a Qwen3.5-style hybrid, and the complete Qwen4
+  text architecture, which uses nearly every operation at once.
   `tools/make_reference.py` builds them; nothing is downloaded.
 - **Fast kernels:** one layer at a time, the GPU matches the CPU doing the same rounding to about one part in a million.
 - **Whole models:** both GPUs match the CPU for every operation, 4 and 8 bits, looped and not, one token at a time, with
@@ -303,7 +315,7 @@ the fastest choice per GPU and driver.
 1. **Kernel test:** done, except for a run on real AMD hardware.
 2. **Dense path:** done, except for a check against a real model.
 3. **First usable server:** done.
-4. **MoE, Engram, looping, linear attention, models larger than VRAM:** done. Remaining: sliding windows, early exit, last-loop
+4. **MoE, Engram, looping, linear attention, models larger than VRAM:** done. Sparse attention: done. Remaining: sliding windows, early exit, last-loop
    caching, and running spilled dense layers on the CPU.
 5. **Release:** cloud container, benchmarks, AMD testing.
 

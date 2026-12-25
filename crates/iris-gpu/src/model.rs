@@ -92,6 +92,10 @@ enum Shader {
     Conv,
     ConvKeep,
     Slice,
+    Merge,
+    IndexBlock,
+    IndexScore,
+    IndexSelect,
     DeltaNet,
     SpillInt8,
     SpillHalf,
@@ -132,7 +136,10 @@ impl Shader {
             Shader::MoeFetch => &[2],
             Shader::MoeAssign => &[0, 1, 2],
             Shader::MoeGather | Shader::MoeScatter | Shader::GroupDot | Shader::Spread => &[2],
-            Shader::Lookup | Shader::Slice | Shader::ToHalf => &[1],
+            Shader::Lookup | Shader::Slice | Shader::Merge | Shader::ToHalf => &[1],
+            Shader::IndexBlock => &[4],
+            Shader::IndexScore => &[3],
+            Shader::IndexSelect => &[2],
             Shader::Conv => &[4],
             Shader::ConvKeep => &[2],
             Shader::DeltaNet => &[6, 7],
@@ -178,6 +185,10 @@ impl Shader {
             (Shader::ConvKeep, false) => spv!("conv_keep"),
             (Shader::ConvKeep, true) => spv!("conv_keepw"),
             (Shader::Slice, _) => spv!("slice"),
+            (Shader::Merge, _) => spv!("merge"),
+            (Shader::IndexBlock, _) => spv!("index_block"),
+            (Shader::IndexScore, _) => spv!("index_score"),
+            (Shader::IndexSelect, _) => spv!("index_select"),
             (Shader::DeltaNet, _) => spv!("delta_net"),
             (Shader::SpillInt8, false) => spv!("matmul_int88y"),
             (Shader::SpillInt8, true) => spv!("matmul_int84y"),
@@ -228,6 +239,8 @@ pub struct GpuModel {
     expert_caches: HashMap<usize, Buffer>,
     /// Spilled matrices are copied here in turn to process several tokens.
     scratch: Vec<Buffer>,
+    /// Blocks picked by sparse attention and their scores, for the layer being computed.
+    chosen: Option<(Buffer, Buffer)>,
     spilled: u64,
     tables: Vec<Table>,
     /// Token ids by sequence, kept if the model has lookup tables.
@@ -299,6 +312,11 @@ fn conv_keep(plan: &Plan, reach: usize, ctx: usize) -> usize {
     if plan.rewindable() { cache_len(ctx).max(reach) } else { reach }
 }
 
+/// Positions kept for sparse attention's index: whole blocks.
+fn index_len(ctx: usize, block: usize) -> usize {
+    ctx.next_multiple_of(block)
+}
+
 /// Bytes per value in a convolution's cache. Running state is sensitive to errors in what it is fed, and
 /// in models that have it these caches are tiny.
 fn conv_bytes(plan: &Plan) -> usize {
@@ -314,6 +332,10 @@ fn state_bytes(plan: &Plan, kind: StateKind, ctx: usize) -> (usize, usize) {
         }
         StateKind::Conv { width, reach } => (conv_keep(plan, reach, ctx) * width * conv_bytes(plan), 0),
         StateKind::Recurrent { size } => (size * 4, 0),
+        StateKind::Index { dim, block } => {
+            let blocks = index_len(ctx, block) / block;
+            (blocks * block * dim * 4, blocks * dim * 4)
+        }
     }
 }
 
@@ -362,7 +384,7 @@ fn moe_slots(batch: usize, m: &Moe) -> usize {
 
 /// Upper limit on how many dispatches an op records.
 fn dispatches(op: &Op) -> usize {
-    if matches!(op, Op::Moe { .. }) { 24 } else { 4 }
+    if matches!(op, Op::Moe { .. }) { 24 } else { 8 }
 }
 
 /// How several tokens at once are multiplied by a matrix, fastest first.
@@ -667,6 +689,17 @@ impl GpuModel {
                 widest = widest.max(plan.widths[x.0]);
             }
         }
+        let (mut chosen, mut most_blocks) = (0, 0);
+        for op in &plan.ops {
+            if let Op::Attention { index: Some(i), .. } = op {
+                let blocks = (index_len(opt.ctx, i.block) / i.block).next_multiple_of(32);
+                // Scores of all blocks have to fit in memory shared by a workgroup.
+                let room = gpu.caps.max_shared as usize / 5;
+                ensure!(blocks <= room, "this model supports contexts up to {} tokens on this GPU", room * i.block);
+                chosen = chosen.max(1 + i.top.min(blocks) + blocks / 32);
+                most_blocks = most_blocks.max(blocks);
+            }
+        }
         let logit_bytes = MAX_OUTPUTS.min(batch) * stride(plan.vocab) * 4;
         let (pool, cmd, fence) = unsafe {
             let pool = dev.create_command_pool(
@@ -695,6 +728,10 @@ impl GpuModel {
         let mut m = GpuModel {
             expert_caches: HashMap::new(),
             scratch: vec![],
+            chosen: match chosen {
+                0 => None,
+                _ => Some((buf(batch * chosen * 4)?, buf(batch * most_blocks * 4)?)),
+            },
             spilled: 0,
             tables,
             history,
@@ -863,7 +900,11 @@ impl GpuModel {
 
     fn make_rope_tables(&mut self) -> Result<()> {
         for op in &self.plan.ops {
-            let Op::Rope { dims, theta, .. } = *op else { continue };
+            let (dims, theta) = match *op {
+                Op::Rope { dims, theta, .. } => (dims, theta),
+                Op::Attention { index: Some(i), .. } => (i.rotary_dims, i.theta),
+                _ => continue,
+            };
             let key = (dims, theta.to_bits());
             if self.ropes.contains_key(&key) {
                 continue;
@@ -982,6 +1023,11 @@ impl GpuModel {
                         out.push((k.raw, at, used as u64));
                     }
                     StateKind::Recurrent { .. } => out.push((k.raw, at, step)),
+                    StateKind::Index { dim, block } => {
+                        out.push((k.raw, at, (len * dim * 4) as u64));
+                        let at = at / block as u64;
+                        out.push((v.raw, at, (len / block * dim * 4) as u64));
+                    }
                 }
             }
         }
@@ -1301,6 +1347,7 @@ impl GpuModel {
             pipelines,
             expert_caches,
             scratch,
+            chosen,
             ..
         } = self;
         let dev = &gpu.dev;
@@ -1371,10 +1418,17 @@ impl GpuModel {
                             let push = [(width(*a) / w) as u32, stride(width(*a)) as u32, st];
                             r.run(Shader::GroupDot, false, &[], &[slot(*a), slot(*b), y], &push, w, n)?;
                         }
+                        Op::Merge { x, .. } => {
+                            let parts = width(*x) / w;
+                            let push = [w as u32, st, stride(width(*x)) as u32, parts as u32];
+                            r.run(Shader::Merge, false, &[], &[slot(*x), y], &push, per4, n)?;
+                        }
                         Op::Spread { gates, x, .. } => {
-                            let (g, v) = (width(*gates), width(*x));
-                            let push = [w as u32, v as u32, stride(v) as u32, stride(g) as u32, st];
-                            r.run(Shader::Spread, false, &[], &[slot(*gates), slot(*x), y], &push, per4, n)?;
+                            let (g, v) = (gates.map_or(4, width), width(*x));
+                            let plain = gates.is_none() as u32;
+                            let gates = gates.unwrap_or(*x);
+                            let push = [w as u32, v as u32, stride(v) as u32, stride(g) as u32, st, plain];
+                            r.run(Shader::Spread, false, &[], &[slot(gates), slot(*x), y], &push, per4, n)?;
                         }
                         Op::Conv { x, kernel, dilation, state, .. } => {
                             let (cache, base) = ((kv[*state].0.raw, 0), (pass * opt.seqs) as u32);
@@ -1615,7 +1669,7 @@ impl GpuModel {
                             let push = [w as u32, st, *head_dim as u32, *dims as u32];
                             r.run(Shader::Rope, false, &[], &[slot(*x), table, tokens, y], &push, w.div_ceil(64), n)?;
                         }
-                        Op::Attention { q, k, v, state, spec, .. } => {
+                        Op::Attention { q, k, v, state, spec, index, .. } => {
                             let (ck, cv) = &kv[*state];
                             let kw = width(*k);
                             let (kh, d) = (spec.kv_heads as u32, spec.head_dim as u32);
@@ -1625,7 +1679,58 @@ impl GpuModel {
                                 let binds = [slot(*x), tokens, (cache.raw, 0)];
                                 r.run(Shader::CacheWrite, false, &[], &binds, &push, (kw / 4).div_ceil(64), n)?;
                             }
-                            let binds = [slot(*q), (ck.raw, 0), (cv.raw, 0), tokens, y];
+                            let mut binds = vec![slot(*q), (ck.raw, 0), (cv.raw, 0), tokens, y];
+                            let (mut each, mut top, mut block) = (0, 0, 0);
+                            if let Some(i) = index {
+                                let keep = index_len(opt.ctx, i.block);
+                                let blocks = (keep / i.block).next_multiple_of(32);
+                                (block, top) = (i.block as u32, i.top.min(blocks) as u32);
+                                each = 1 + top + blocks as u32 / 32;
+                                let (keys, means) = &kv[i.state];
+                                let (keys, means) = ((keys.raw, 0), (means.raw, 0));
+                                let (d, dst, keep) = (i.dim as u32, stride(i.dim) as u32, keep as u32);
+                                let push = [d, dst, keep, base];
+                                let groups = (i.dim / 4).div_ceil(64);
+                                r.run(Shader::ConvKeep, true, &[], &[slot(i.k), tokens, keys], &push, groups, n)?;
+                                let table = (ropes[&(i.rotary_dims, i.theta.to_bits())].raw, 0);
+                                let push = [d, block, keep, base, i.rotary_dims as u32, f(i.eps)];
+                                r.run(
+                                    Shader::IndexBlock,
+                                    false,
+                                    &[],
+                                    &[keys, whole(i.scale), table, tokens, means],
+                                    &push,
+                                    n,
+                                    1,
+                                )?;
+                                let (chosen, scores) = chosen.as_ref().unwrap();
+                                let (chosen, scores) = ((chosen.raw, 0), (scores.raw, 0));
+                                let stride = stride(width(i.q)) as u32;
+                                let push = [block, keep, base, i.heads as u32, stride, blocks as u32, n as u32];
+                                let inputs = [slot(i.q), means, tokens, scores];
+                                r.run(
+                                    Shader::IndexScore,
+                                    false,
+                                    &[d / 4],
+                                    &inputs,
+                                    &push,
+                                    blocks.div_ceil(64),
+                                    n.div_ceil(16),
+                                )?;
+                                let most = [blocks as u32];
+                                r.run(
+                                    Shader::IndexSelect,
+                                    false,
+                                    &most,
+                                    &[scores, tokens, chosen],
+                                    &[block, top],
+                                    n,
+                                    1,
+                                )?;
+                                binds.push(chosen);
+                            } else {
+                                binds.push(tokens); // unused, but the shader names it
+                            }
                             // Heads that don't divide into 16s can't use the matrix version.
                             let kinds = if d % 16 == 0 {
                                 [(Shader::AttentionCoop, lists[0]), (Shader::Attention, lists[1])]
@@ -1634,9 +1739,10 @@ impl GpuModel {
                             };
                             for (shader, (list, count)) in kinds {
                                 if count > 0 {
-                                    let push = [st, spec.heads as u32, kh, ctx, base, list as u32, f(spec.scale)];
+                                    let push =
+                                        [st, spec.heads as u32, kh, ctx, base, list as u32, f(spec.scale), each, top];
                                     let group = attention_group(gpu, d);
-                                    r.run(shader, false, &[d, group], &binds, &push, spec.heads, count)?;
+                                    r.run(shader, false, &[d, group, block], &binds, &push, spec.heads, count)?;
                                 }
                             }
                         }

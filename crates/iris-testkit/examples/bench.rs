@@ -21,7 +21,10 @@ fn main() -> Result<()> {
     let q4 = flag("q4");
     let mut b = PlanBuilder::new(65536);
     let mut x = b.embed("embed", 2048);
-    let a = blocks::RotaryAttention { heads: 32, kv_heads: 8, head_dim: 64, theta: 1e6, ..Default::default() };
+    // `sparse`: attend to at most 512 tokens from earlier blocks. `long`: more context, fewer sequences.
+    let (sparse, long) = (flag("sparse"), flag("long"));
+    let sparse = sparse.then_some(blocks::Sparse { heads: 4, dim: 128, block: 16, budget: 512, eps: 1e-5 });
+    let a = blocks::RotaryAttention { heads: 32, kv_heads: 8, head_dim: 64, theta: 1e6, sparse, ..Default::default() };
     let engram = flag("engram");
     let hybrid = flag("hybrid");
     let large = flag("large");
@@ -74,6 +77,8 @@ fn main() -> Result<()> {
             "engram-"
         } else if hybrid {
             "hybrid-"
+        } else if sparse.is_some() {
+            "sparse-"
         } else {
             ""
         }
@@ -91,8 +96,8 @@ fn main() -> Result<()> {
     let vram = std::env::args().find_map(|a| a.strip_prefix("vram=")?.parse::<u64>().ok()).map(|m| m << 20);
     let opt = Options {
         vram,
-        seqs: 16,
-        ctx: 2816,
+        seqs: if long { 2 } else { 16 },
+        ctx: if long { 16640 } else { 2816 },
         batch: 256,
         precision: if flag("precise") { Precision::Precise } else { Precision::Auto },
         ..Default::default()
@@ -100,13 +105,16 @@ fn main() -> Result<()> {
     let mut m = GpuModel::load(&gpu, plan, &store, opt)?;
     println!("load: {:.2} s, {:.2} GB in system memory", start.elapsed().as_secs_f32(), m.spilled() as f32 / 1e9);
 
-    let prompt: Vec<_> = (0..2560).map(|p| Token { id: p * 7 % 65536, seq: 0, pos: p, logits: p == 2559 }).collect();
+    let length = if long { 16000u32 } else { 2560 };
+    let prompt: Vec<_> =
+        (0..length).map(|p| Token { id: p * 7 % 65536, seq: 0, pos: p, logits: p == length - 1 }).collect();
     for _ in 0..3 {
         let t = Instant::now();
         m.forward(&prompt, None)?;
-        println!("prefill 2560 tokens: {:.0} tokens/s", 2560.0 / t.elapsed().as_secs_f32());
+        println!("prefill {length} tokens: {:.0} tokens/s", length as f32 / t.elapsed().as_secs_f32());
     }
-    for (seqs, at) in [(1u32, 32u32), (1, 2560), (4, 32), (16, 32)] {
+    let more = if long { [(1u32, 32u32), (1, length)].to_vec() } else { vec![(1, 32), (1, length), (4, 32), (16, 32)] };
+    for (seqs, at) in more {
         // Linear attention can only continue from where a sequence is, so those get their tokens first.
         if hybrid {
             for seq in 0..seqs {
@@ -127,7 +135,7 @@ fn main() -> Result<()> {
     }
     if flag("profile") {
         m.forward(&prompt, None)?;
-        let one = [Token { id: 5, seq: 0, pos: 2560, logits: true }];
+        let one = [Token { id: 5, seq: 0, pos: length, logits: true }];
         for (name, batch) in [("prefill", &prompt[..]), ("decode", &one[..])] {
             m.start_profile()?;
             m.forward(batch, None)?;

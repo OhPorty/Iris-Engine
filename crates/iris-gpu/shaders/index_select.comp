@@ -1,0 +1,67 @@
+#version 460
+// Sparse attention: keeps each token's best blocks. Writes, per token, how many were kept, their numbers in
+// order, and the same as one bit per block.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint MAX = 64; // most blocks a sequence can have, a multiple of 32
+layout(push_constant) uniform P { uint block, top; };
+layout(binding = 0) readonly buffer I { uint scored[]; }; // from index_score.comp
+layout(binding = 1) readonly buffer T { Token tokens[]; };
+layout(binding = 2) writeonly buffer O { uint chosen[]; }; // [token][1 + top + MAX / 32]
+const uint WORDS = MAX / 32;
+shared uint score[MAX]; // as bits, which sort like the numbers because none is negative
+shared uint above[WORDS]; // blocks that are in, one bit each
+shared uint equal[WORDS]; // blocks tied at the cut
+shared uint before[WORDS];
+shared uint total;
+
+void main() {
+    uint id = gl_LocalInvocationIndex, n = gl_WorkGroupID.x;
+    uint count = (tokens[n].pos + 1) / block, out0 = n * (1 + top + WORDS);
+    for (uint i = id; i < WORDS; i += 64) above[i] = equal[i] = 0;
+    for (uint b = id; b < count; b += 64) score[b] = scored[n * MAX + b];
+    barrier();
+
+    // Finds the highest cut that still leaves enough blocks at or above it, one bit at a time.
+    uint cut = 0;
+    if (count > top) {
+        for (int bit = 30; bit >= 0; bit--) {
+            uint low = cut | 1u << bit, c = 0;
+            if (id == 0) total = 0;
+            barrier();
+            for (uint b = id; b < count; b += 64) c += uint(score[b] >= low);
+            atomicAdd(total, c);
+            barrier();
+            if (total >= top) cut = low;
+            barrier();
+        }
+    }
+    for (uint b = id; b < count; b += 64) {
+        if (count <= top || score[b] > cut) atomicOr(above[b / 32], 1u << (b % 32));
+        else if (score[b] == cut) atomicOr(equal[b / 32], 1u << (b % 32));
+    }
+    barrier();
+    if (id == 0) {
+        uint spare = top, sum = 0;
+        for (uint i = 0; i < WORDS; i++) spare -= min(spare, bitCount(above[i]));
+        // Of tied blocks the earliest win.
+        for (uint i = 0; i < WORDS && spare > 0; i++) {
+            for (uint e = equal[i]; e != 0 && spare > 0; e &= e - 1) {
+                above[i] |= e & (~e + 1);
+                spare--;
+            }
+        }
+        for (uint i = 0; i < WORDS; i++) {
+            before[i] = sum;
+            sum += bitCount(above[i]);
+        }
+        chosen[out0] = sum;
+    }
+    barrier();
+    for (uint i = id; i < WORDS; i += 64) {
+        uint k = before[i];
+        chosen[out0 + 1 + top + i] = above[i];
+        for (uint rest = above[i]; rest != 0; rest &= rest - 1) chosen[out0 + 1 + k++] = i * 32 + findLSB(rest);
+    }
+}

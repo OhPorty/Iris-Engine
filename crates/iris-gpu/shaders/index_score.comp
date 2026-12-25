@@ -1,0 +1,33 @@
+#version 460
+// Sparse attention: how well each complete block matches each token. A workgroup covers 64 blocks and 16
+// tokens, so that each key is loaded once for all of them.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint D4 = 32; // a quarter of the key size
+layout(push_constant) uniform P { uint block, keep, base, heads, stride, most, count; }; // most: scores per token
+layout(binding = 0) readonly buffer Q { vec4 q[]; };
+layout(binding = 1) readonly buffer B { vec4 blocks[]; };
+layout(binding = 2) readonly buffer T { Token tokens[]; };
+layout(binding = 3) writeonly buffer O { float score[]; };
+
+void main() {
+    uint b = gl_GlobalInvocationID.x, first = gl_WorkGroupID.y * 16, have = NONE;
+    vec4 key[D4];
+    for (uint n = first; n < min(first + 16, count); n++) {
+        Token t = tokens[n];
+        if (b >= (t.pos + 1) / block) continue;
+        if (have != t.seq) {
+            have = t.seq;
+            uint from = ((base + t.seq) * (keep / block) + b) * D4;
+            for (uint i = 0; i < D4; i++) key[i] = blocks[from + i];
+        }
+        float s = 0;
+        for (uint h = 0; h < heads; h++) {
+            float x = 0;
+            for (uint i = 0; i < D4; i++) x += dot(q[n * stride / 4 + h * D4 + i], key[i]);
+            s += max(x, 0.0);
+        }
+        score[n * most + b] = s;
+    }
+}

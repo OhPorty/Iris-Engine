@@ -106,6 +106,29 @@ pub struct Attention {
     pub scale: f32,
 }
 
+/// Restricts attention to the most relevant parts of a long sequence. Tokens are grouped into blocks, each with
+/// one averaged key. A token attends to the blocks that match its index queries best, and to everything after
+/// the last complete block.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockIndex {
+    /// Queries, ready to use, and keys as projected; one key head of `dim` values.
+    pub q: Value,
+    pub k: Value,
+    /// Scales the averaged keys after they are normalized with `eps`.
+    pub scale: Tensor,
+    pub eps: f32,
+    pub heads: usize,
+    pub dim: usize,
+    /// Tokens per block.
+    pub block: usize,
+    /// Most blocks a token attends to.
+    pub top: usize,
+    /// Rotary embedding of the averaged keys, at the position of their first token.
+    pub rotary_dims: usize,
+    pub theta: f32,
+    pub state: usize,
+}
+
 /// Linear attention with the gated delta rule: each head keeps one key_dim x value_dim matrix.
 #[derive(Clone, Copy, Debug)]
 pub struct DeltaNet {
@@ -175,9 +198,14 @@ pub enum Op {
         b: Value,
         out: Value,
     },
-    /// Repeats `x` once per gate, multiplied by that gate.
+    /// Repeats `x` once per gate, multiplied by that gate. Without gates, just repeats it.
     Spread {
-        gates: Value,
+        gates: Option<Value>,
+        x: Value,
+        out: Value,
+    },
+    /// Splits `x` into parts as wide as the result and adds them up.
+    Merge {
         x: Value,
         out: Value,
     },
@@ -253,6 +281,7 @@ pub enum Op {
         out: Value,
         state: usize,
         spec: Attention,
+        index: Option<BlockIndex>,
     },
     Unary {
         f: Unary,
@@ -291,6 +320,7 @@ impl Op {
             | Op::Lookup { out, .. }
             | Op::GroupDot { out, .. }
             | Op::Spread { out, .. }
+            | Op::Merge { out, .. }
             | Op::Conv { out, .. }
             | Op::Slice { out, .. }
             | Op::DeltaNet { out, .. }
@@ -311,7 +341,8 @@ impl Op {
         match *self {
             Op::Embed { .. } | Op::Lookup { .. } => vec![],
             Op::GroupDot { a, b, .. } => vec![a, b],
-            Op::Spread { gates, x, .. } => vec![gates, x],
+            Op::Spread { gates, x, .. } => gates.into_iter().chain([x]).collect(),
+            Op::Merge { x, .. } => vec![x],
             Op::DeltaNet { q, k, v, beta, decay, .. } => vec![q, k, v, beta, decay],
             Op::Conv { x, .. }
             | Op::Slice { x, .. }
@@ -323,7 +354,9 @@ impl Op {
             | Op::Scale { x, .. }
             | Op::Outputs { x, .. } => vec![x],
             Op::Moe { x, scores, .. } => vec![x, scores],
-            Op::Attention { q, k, v, .. } => vec![q, k, v],
+            Op::Attention { q, k, v, index, .. } => {
+                [q, k, v].into_iter().chain(index.iter().flat_map(|i| [i.q, i.k])).collect()
+            }
             Op::Binary { a, b, .. } => vec![a, b],
         }
     }
@@ -364,6 +397,8 @@ pub struct Section {
 pub enum StateKind {
     /// Keys and values of every token so far.
     Attention { kv_heads: usize, head_dim: usize },
+    /// Index keys of every token and of every complete block.
+    Index { dim: usize, block: usize },
     /// Recent inputs of a convolution that looks back `reach` tokens.
     Conv { width: usize, reach: usize },
     /// A fixed amount of numbers rewritten at every token.
@@ -402,13 +437,14 @@ impl Plan {
     }
 
     /// Linear layers whose input is never rounded: they are tiny, and small errors in what they produce have
-    /// large effects. Router scores decide which experts run; linear attention's rates decide how much of its
+    /// large effects. Router scores decide which experts run, index keys which blocks are attended to, linear attention's rates decide how much of its
     /// state survives.
     pub fn exact_outputs(&self) -> Vec<Value> {
         let mut out = vec![];
         for op in self.ops.iter().rev() {
             match *op {
                 Op::Moe { scores, .. } => out.push(scores),
+                Op::Attention { index: Some(i), .. } => out.extend([i.q, i.k]),
                 Op::DeltaNet { q, k, v, beta, decay, .. } => out.extend([q, k, v, beta, decay]),
                 // Follow them back through element-wise steps.
                 Op::Unary { x, out: y, .. }
@@ -417,6 +453,7 @@ impl Plan {
                 | Op::Slice { x, out: y, .. }
                 | Op::Conv { x, out: y, .. }
                 | Op::RmsNorm { x, out: y, .. }
+                | Op::Rope { x, out: y, .. }
                     if out.contains(&y) =>
                 {
                     out.push(x)
@@ -429,7 +466,7 @@ impl Plan {
 
     /// Whether each sequence's tokens must arrive without gaps.
     pub fn consecutive(&self) -> bool {
-        self.states.iter().any(|s| !matches!(s.kind, StateKind::Attention { .. }))
+        self.states.iter().any(|s| !matches!(s.kind, StateKind::Attention { .. } | StateKind::Index { .. }))
     }
 }
 
@@ -604,6 +641,35 @@ impl PlanBuilder {
     }
 
     pub fn attention(&mut self, q: Value, k: Value, v: Value, spec: Attention) -> Value {
+        self.any_attention(q, k, v, spec, None)
+    }
+
+    /// Attention to selected blocks only. `index.scale` is the vector named `scale`, `index.state` is filled in.
+    pub fn sparse_attention(
+        &mut self,
+        [q, k, v]: [Value; 3],
+        spec: Attention,
+        scale: &str,
+        mut index: BlockIndex,
+    ) -> Value {
+        let (d, i) = (index.dim, &index);
+        let ok = self.width(i.q) == i.heads * d
+            && self.width(i.k) == d
+            && i.block > 0
+            && i.top > 0
+            && d % 4 == 0
+            && d <= 1024
+            && i.rotary_dims % 2 == 0
+            && i.rotary_dims > 0
+            && i.rotary_dims <= d;
+        self.check(ok, || format!("sparse attention: inputs don't fit {index:?}"));
+        index.scale = self.tensor(scale, TensorKind::Vector, 1, d);
+        index.state = self.states.len();
+        self.states.push(StateSpec { kind: StateKind::Index { dim: d, block: index.block }, copies: self.copies });
+        self.any_attention(q, k, v, spec, Some(index))
+    }
+
+    fn any_attention(&mut self, q: Value, k: Value, v: Value, spec: Attention, index: Option<BlockIndex>) -> Value {
         let (qw, kw) = (spec.heads * spec.head_dim, spec.kv_heads * spec.head_dim);
         let ok = self.width(q) == qw
             && self.width(k) == kw
@@ -618,7 +684,7 @@ impl PlanBuilder {
             copies: self.copies,
         });
         let out = self.value(qw);
-        self.ops.push(Op::Attention { q, k, v, out, state, spec });
+        self.ops.push(Op::Attention { q, k, v, out, state, spec, index });
         out
     }
 
@@ -655,7 +721,26 @@ impl PlanBuilder {
         let w = self.width(x);
         self.check(w.is_multiple_of(4), || format!("spread: width {w} is not a multiple of 4"));
         let out = self.value(self.width(gates) * w);
-        self.ops.push(Op::Spread { gates, x, out });
+        self.ops.push(Op::Spread { gates: Some(gates), x, out });
+        out
+    }
+
+    /// `x` several times over, for models with parallel residual streams.
+    pub fn repeat_values(&mut self, x: Value, times: usize) -> Value {
+        let w = self.width(x);
+        self.check(w % 4 == 0 && times > 0, || format!("can't repeat width {w} {times} times"));
+        let out = self.value(w * times);
+        self.ops.push(Op::Spread { gates: None, x, out });
+        out
+    }
+
+    /// Splits `x` into equal parts and adds them up.
+    pub fn merge(&mut self, x: Value, parts: usize) -> Value {
+        let w = self.width(x);
+        let ok = parts > 0 && w % (parts * 4) == 0;
+        self.check(ok, || format!("merge: width {w} doesn't split into {parts}"));
+        let out = self.value(if ok { w / parts } else { w });
+        self.ops.push(Op::Merge { x, out });
         out
     }
 

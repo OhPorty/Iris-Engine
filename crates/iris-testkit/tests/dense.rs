@@ -5,8 +5,8 @@ use iris_model::{
 };
 use iris_store::{Format, SafeTensors, Store, Writer, quantize};
 use iris_testkit::{
-    EXACT_LIMIT, ExampleDecoder, ExampleEngram, ExampleHybrid, ExampleMoe, FAST_LIMIT, NgramPicker, Report,
-    conformance, difference, on_gpu, random_weights,
+    EXACT_LIMIT, ExampleCombined, ExampleDecoder, ExampleEngram, ExampleHybrid, ExampleMoe, FAST_LIMIT, NgramPicker,
+    Report, conformance, difference, on_gpu, random_weights,
 };
 use serde_json::Value as Json;
 use std::{path::PathBuf, sync::Arc};
@@ -110,6 +110,44 @@ fn moe_matches_hugging_face() {
 #[test]
 fn hybrid_matches_hugging_face() {
     on_gpu(|| check_reference("hybrid", &ExampleHybrid))
+}
+
+#[test]
+fn combined_matches_hugging_face() {
+    on_gpu(|| check_reference("combined", &ExampleCombined))
+}
+
+/// Few enough blocks that most of the sequence is left out, blocks of odd sizes, and in a loop.
+#[test]
+fn sparse_attention_agrees() {
+    on_gpu(|| {
+        for (block, budget, loops) in [(4, 8, None), (5, 15, Some(2)), (16, 16, None)] {
+            let mut b = PlanBuilder::new(200);
+            let x = b.embed("embed", 96);
+            let a = blocks::RotaryAttention {
+                heads: 4,
+                kv_heads: 2,
+                head_dim: 32,
+                theta: 1e4,
+                rotary_dims: Some(16),
+                sparse: Some(blocks::Sparse { heads: 3, dim: 32, block, budget, eps: 1e-6 }),
+                ..Default::default()
+            };
+            let body = |b: &mut PlanBuilder, x| {
+                let h = b.rms_norm(x, "norm", 1e-6);
+                let h = blocks::rotary_attention(b, h, "attn", &a);
+                let x = b.add(x, h);
+                b.rms_norm(x, "out_norm", 1e-6)
+            };
+            let x = match loops {
+                Some(_) => b.repeat(Loops { min: 1, max: 3, default: 1 }, x, body),
+                None => body(&mut b, x),
+            };
+            let x = b.outputs(x);
+            let logits = b.linear(x, "embed", 200);
+            check(&format!("sparse-{block}"), &b.finish(logits).unwrap(), loops);
+        }
+    })
 }
 
 /// Head sizes as in published models and ones that don't fill a workgroup, also inside a loop.
@@ -280,6 +318,7 @@ fn everything(loops: Option<Loops>) -> Plan {
                 qk_norm: (i > 1).then_some(1e-6),
                 rotary_dims: (i == 2).then_some(12),
                 gated: i == 0,
+                ..Default::default()
             };
             let h = blocks::rotary_attention(b, h, &format!("{i}.attn"), &a);
             let h = b.mul_vector(h, &format!("{i}.scale"));

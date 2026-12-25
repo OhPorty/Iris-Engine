@@ -1,0 +1,42 @@
+#version 460
+// Sparse attention: when a token completes a block, averages the block's keys, normalizes the result and
+// gives it the rotary position of the block's first token.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint d, block, keep, base, dims; float eps; };
+layout(binding = 0) readonly buffer C { float keys[]; }; // every token's
+layout(binding = 1) readonly buffer S { float scale[]; };
+layout(binding = 2) readonly buffer R { vec2 table[]; };
+layout(binding = 3) readonly buffer T { Token tokens[]; };
+layout(binding = 4) writeonly buffer B { float blocks[]; };
+shared float mean[1024];
+shared float part[64];
+
+void main() {
+    uint id = gl_LocalInvocationIndex;
+    Token t = tokens[gl_WorkGroupID.x];
+    if ((t.pos + 1) % block != 0) return;
+    uint first = t.pos + 1 - block, seq = (base + t.seq) * keep;
+    float sum = 0;
+    for (uint i = id; i < d; i += 64) {
+        float m = 0;
+        for (uint p = first; p <= t.pos; p++) m += keys[(seq + p) * d + i];
+        mean[i] = m / float(block);
+        sum += mean[i] * mean[i];
+    }
+    part[id] = sum;
+    barrier();
+    sum = 0;
+    for (uint i = 0; i < 64; i++) sum += part[i];
+    float k = inversesqrt(sum / float(d) + eps);
+    uint h = dims / 2, to = (seq / block + first / block) * d;
+    for (uint i = id; i < d; i += 64) {
+        float v = mean[i] * scale[i];
+        if (i < dims) {
+            vec2 r = table[first * h + i % h];
+            v = i < h ? v * r.x - mean[i + h] * scale[i + h] * r.y : mean[i - h] * scale[i - h] * r.y + v * r.x;
+        }
+        blocks[to + i] = v * k;
+    }
+}

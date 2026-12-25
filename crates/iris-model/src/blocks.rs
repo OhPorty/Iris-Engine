@@ -1,5 +1,5 @@
 //! Common blocks built from the basic operations. Adapters can use these or write their own.
-use crate::{Adjust, Attention, DeltaNet, Moe, PlanBuilder, Unary, Value};
+use crate::{Adjust, Attention, BlockIndex, DeltaNet, Moe, PlanBuilder, Tensor, Unary, Value};
 
 /// Multi-head attention with rotary positions and shared key/value heads.
 #[derive(Clone, Copy, Debug, Default)]
@@ -15,6 +15,20 @@ pub struct RotaryAttention {
     pub rotary_dims: Option<usize>,
     /// `q_proj` also produces a gate for each head's result: `[query, gate]` head by head.
     pub gated: bool,
+    /// Attend only to the best blocks of a long sequence.
+    pub sparse: Option<Sparse>,
+}
+
+/// Settings of [`BlockIndex`]. Uses tensors `indexer.index_qk_proj`, `indexer.q_layernorm` and
+/// `indexer.k_layernorm`.
+#[derive(Clone, Copy, Debug)]
+pub struct Sparse {
+    pub heads: usize,
+    pub dim: usize,
+    /// Tokens per block, and most tokens taken from complete blocks.
+    pub block: usize,
+    pub budget: usize,
+    pub eps: f32,
 }
 
 /// Uses tensors `{prefix}.q_proj`, `.k_proj`, `.v_proj` and `.o_proj`.
@@ -44,7 +58,32 @@ pub fn rotary_attention(b: &mut PlanBuilder, x: Value, prefix: &str, a: &RotaryA
         head_dim: a.head_dim,
         scale: 1.0 / (a.head_dim as f32).sqrt(),
     };
-    let mut y = b.attention(q, k, v, spec);
+    let mut y = match a.sparse {
+        None => b.attention(q, k, v, spec),
+        Some(s) => {
+            let name = |n: &str| format!("{prefix}.indexer.{n}.weight");
+            let all = (s.heads + 1) * s.dim;
+            let qk = b.linear(x, &name("index_qk_proj"), all);
+            let iq = b.slice(qk, all, 0, s.heads * s.dim);
+            let iq = b.grouped_rms_norm(iq, &name("q_layernorm"), s.dim, true, s.eps);
+            let iq = b.partial_rope(iq, s.dim, dims, a.theta);
+            let ik = b.slice(qk, all, s.heads * s.dim, s.dim);
+            let index = BlockIndex {
+                q: iq,
+                k: ik,
+                scale: Tensor(0),
+                eps: s.eps,
+                heads: s.heads,
+                dim: s.dim,
+                block: s.block,
+                top: s.budget / s.block.max(1),
+                rotary_dims: dims,
+                theta: a.theta,
+                state: 0,
+            };
+            b.sparse_attention([q, k, v], spec, &name("k_layernorm"), index)
+        }
+    };
     if let Some(gate) = gate {
         let gate = b.unary(Unary::Sigmoid, gate);
         y = b.mul(y, gate);

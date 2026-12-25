@@ -1,7 +1,7 @@
 //! Reference backend: plain loops, 32-bit floats, one buffer per value. Used to check the GPU.
 use anyhow::{Result, ensure};
 use half::f16;
-use iris_model::{Attention, Binary, DeltaNet, Moe, Op, Plan, Score, StateKind, TensorKind, Token, Unary};
+use iris_model::{Attention, Binary, BlockIndex, DeltaNet, Moe, Op, Plan, Score, StateKind, TensorKind, Token, Unary};
 use iris_store::{Format, Store, dequantize};
 
 /// Imitates the GPU's rounding, to tell its effect apart from mistakes.
@@ -49,6 +49,7 @@ impl CpuModel {
                         (n, n)
                     }
                     StateKind::Conv { width, .. } => (seqs * ctx * width, 0),
+                    StateKind::Index { dim, .. } => (seqs * ctx * dim, 0),
                     StateKind::Recurrent { size } => (seqs * size, 0),
                 };
                 (0..s.copies).map(|_| (vec![0.0; k], vec![0.0; v])).collect()
@@ -82,7 +83,17 @@ impl CpuModel {
                             let dot = |(a, b): (&[f32], &[f32])| a.iter().zip(b).map(|(a, b)| a * b).sum();
                             vals[a.0].chunks_exact(g).zip(vals[b.0].chunks_exact(g)).map(dot).collect()
                         }
-                        Op::Spread { gates, x, .. } => vals[gates.0]
+                        Op::Merge { x, out } => {
+                            let w = plan.widths[out.0];
+                            let sum =
+                                |row: &[f32]| (0..w).map(|i| row.iter().skip(i).step_by(w).sum()).collect::<Vec<f32>>();
+                            vals[x.0].chunks_exact(plan.widths[x.0]).flat_map(sum).collect()
+                        }
+                        Op::Spread { gates: None, x, out } => {
+                            let (w, times) = (plan.widths[x.0], plan.widths[out.0] / plan.widths[x.0]);
+                            vals[x.0].chunks_exact(w).flat_map(|r| r.repeat(times)).collect()
+                        }
+                        Op::Spread { gates: Some(gates), x, .. } => vals[gates.0]
                             .chunks_exact(plan.widths[gates.0])
                             .zip(vals[x.0].chunks_exact(plan.widths[x.0]))
                             .flat_map(|(g, x)| g.iter().flat_map(|g| x.iter().map(move |x| g * x)).collect::<Vec<_>>())
@@ -154,15 +165,10 @@ impl CpuModel {
                                 .collect()
                         }
                         Op::Rope { x, head_dim, dims, theta, .. } => {
-                            let (mut y, w, half) = (vals[x.0].clone(), plan.widths[x.0], dims / 2);
+                            let (mut y, w) = (vals[x.0].clone(), plan.widths[x.0]);
                             for (row, t) in y.chunks_exact_mut(w).zip(batch) {
                                 for head in row.chunks_exact_mut(*head_dim) {
-                                    for i in 0..half {
-                                        let a = t.pos as f32 * theta.powf(-(i as f32) / half as f32);
-                                        let (u, v) = (head[i], head[i + half]);
-                                        head[i] = u * a.cos() - v * a.sin();
-                                        head[i + half] = u * a.sin() + v * a.cos();
-                                    }
+                                    rotate(head, t.pos as usize, *dims, *theta);
                                 }
                             }
                             y
@@ -174,12 +180,23 @@ impl CpuModel {
                             let inputs = [q, k, v, beta, decay].map(|x| vals[x.0].as_slice());
                             delta_net(batch, inputs, &mut kv[*state][pass].0, spec)
                         }
-                        Op::Attention { q, k, v, state, spec, .. } => {
+                        Op::Attention { q, k, v, state, spec, index, .. } => {
+                            let allowed = index.as_ref().map(|i| {
+                                let keys = &mut kv[i.state][pass].0;
+                                select_blocks(batch, *ctx, &vals[i.q.0], &vals[i.k.0], &tensors[i.scale.0], keys, i)
+                            });
                             let (k, v) = (&vals[k.0], &vals[v.0]);
                             // The GPU's cache holds 16-bit values.
                             let cached = if round == Round::None { Round::None } else { Round::Half };
                             let (k, v) = (rounded(k, cached), rounded(v, cached));
-                            attention(batch, *ctx, &vals[q.0], &k, &v, &mut kv[*state][pass], spec)
+                            attention(
+                                batch,
+                                *ctx,
+                                [&vals[q.0], &k, &v],
+                                &mut kv[*state][pass],
+                                spec,
+                                allowed.as_deref(),
+                            )
                         }
                         Op::Unary { f, x, .. } => vals[x.0].iter().map(|&v| unary(*f, v)).collect(),
                         Op::Binary { f, a, b, .. } => {
@@ -255,14 +272,63 @@ fn moe(x: &[f32], scores: &[f32], parts: [(&[f32], usize); 3], spec: &Moe, round
     out
 }
 
-fn attention(
+/// For each token, which positions it may attend to.
+fn select_blocks(
     batch: &[Token],
     ctx: usize,
     q: &[f32],
     k: &[f32],
-    v: &[f32],
+    scale: &[f32],
+    keys: &mut [f32],
+    s: &BlockIndex,
+) -> Vec<Vec<bool>> {
+    let d = s.dim;
+    for (t, k) in batch.iter().zip(k.chunks_exact(d)) {
+        keys[(t.seq as usize * ctx + t.pos as usize) * d..][..d].copy_from_slice(k);
+    }
+    let block_key = |seq: usize, b: usize| -> Vec<f32> {
+        let all = &keys[(seq * ctx + b * s.block) * d..][..s.block * d];
+        let mean: Vec<f32> = (0..d).map(|i| all.iter().skip(i).step_by(d).sum::<f32>() / s.block as f32).collect();
+        let norm = (mean.iter().map(|v| v * v).sum::<f32>() / d as f32 + s.eps).sqrt();
+        let mut key: Vec<f32> = mean.iter().zip(scale).map(|(v, s)| v / norm * s).collect();
+        rotate(&mut key, b * s.block, s.rotary_dims, s.theta);
+        key
+    };
+    let pick = |(t, q): (&Token, &[f32])| {
+        let (seen, complete) = (t.pos as usize + 1, (t.pos as usize + 1) / s.block);
+        let score = |b: usize| -> f32 {
+            let key = block_key(t.seq as usize, b);
+            q.chunks_exact(d).map(|q| q.iter().zip(&key).map(|(a, b)| a * b).sum::<f32>().max(0.0)).sum()
+        };
+        let scores: Vec<f32> = (0..complete).map(score).collect();
+        let mut order: Vec<usize> = (0..complete).collect();
+        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        let mut allowed = vec![false; seen];
+        allowed[complete * s.block..].fill(true);
+        order.iter().take(s.top).for_each(|b| allowed[b * s.block..][..s.block].fill(true));
+        allowed
+    };
+    batch.iter().zip(q.chunks_exact(s.heads * d)).map(pick).collect()
+}
+
+/// Rotary embedding of one head at a position.
+fn rotate(head: &mut [f32], pos: usize, dims: usize, theta: f32) {
+    let half = dims / 2;
+    for i in 0..half {
+        let a = pos as f32 * theta.powf(-(i as f32) / half as f32);
+        let (u, v) = (head[i], head[i + half]);
+        head[i] = u * a.cos() - v * a.sin();
+        head[i + half] = u * a.sin() + v * a.cos();
+    }
+}
+
+fn attention(
+    batch: &[Token],
+    ctx: usize,
+    [q, k, v]: [&[f32]; 3],
     cache: &mut (Vec<f32>, Vec<f32>),
     a: &Attention,
+    allowed: Option<&[Vec<bool>]>,
 ) -> Vec<f32> {
     let (d, kw) = (a.head_dim, a.kv_heads * a.head_dim);
     for (i, t) in batch.iter().enumerate() {
@@ -278,6 +344,9 @@ fn attention(
             let mut s: Vec<f32> = (0..=t.pos as usize)
                 .map(|p| q.iter().zip(&cache.0[at(p)..]).map(|(a, b)| a * b).sum::<f32>() * a.scale)
                 .collect();
+            if let Some(allowed) = allowed {
+                s.iter_mut().zip(&allowed[i]).filter(|x| !x.1).for_each(|x| *x.0 = f32::NEG_INFINITY);
+            }
             let top = s.iter().copied().fold(f32::MIN, f32::max);
             s.iter_mut().for_each(|x| *x = (*x - top).exp());
             let sum: f32 = s.iter().sum();

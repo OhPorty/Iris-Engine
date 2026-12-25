@@ -12,7 +12,7 @@ cloud), so it never competes with your game for VRAM or frame time.
 - **Structured output.** Replies held to a JSON Schema, a list of choices, a regex or a grammar, unless cut off by a limit.
 - **Many players at once.** Requests share each GPU step, with priorities, deadlines and cancellation.
 
-**Status: early.** Dense, mixture-of-experts, Engram, looped and linear-attention (hybrid) models work. It has only been tested on an NVIDIA RTX
+**Status: early.** Dense, mixture-of-experts, Engram, looped, linear-attention (hybrid) and sparse-attention models work. It has only been tested on an NVIDIA RTX
 2060 and an Intel UHD 630, with random weights: no real model has been run yet, so output quality is unproven. See
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -49,7 +49,8 @@ Read these first, in the Iris repository:
 - ARCHITECTURE.md, the sections "Models" and "Correctness"
 - crates/iris-model/src/lib.rs and blocks.rs: every operation available
 - crates/iris-testkit/src/lib.rs: ExampleDecoder is a complete adapter to copy from; ExampleMoe,
-  ExampleEngram and ExampleHybrid show experts, on-disk tables and linear attention
+  ExampleEngram and ExampleHybrid show experts, on-disk tables and linear attention,
+  and ExampleCombined wires everything together
 - tools/make_reference.py: how a reference test is made without downloading weights
 
 Rules:
@@ -84,10 +85,10 @@ Steps:
 ````
 
 What an adapter can use today: rotary attention (full or partial) with shared key/value heads, query/key normalization and
-gating; linear attention (gated DeltaNet); RMS norm, linear layers, biases, feed-forward layers, mixture of experts, on-disk n-gram
+gating; sparse attention over scored blocks; linear attention (gated DeltaNet); parallel residual streams; RMS norm, linear layers, biases, feed-forward layers, mixture of experts, on-disk n-gram
 tables (Engram), causal depthwise convolutions, gating, common activations, scaling, tied embeddings, and looped blocks. Matrix
-input widths must be multiples of 32 and head sizes multiples of 8. Not available yet: sliding windows, sparse attention, layer
-norm, and vision or audio input.
+input widths must be multiples of 32 and head sizes multiples of 8. Not available yet: sliding windows, layer norm, and vision
+or audio input.
 
 ## Run a server
 

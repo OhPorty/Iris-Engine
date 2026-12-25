@@ -3,7 +3,8 @@ use iris_runtime::{
     Config, Done, Engine, ErrorCode, Event, Level, Precision, Prompt, Reason, Registry, Request, Running, State,
 };
 use iris_testkit::{
-    EXAMPLE_ARCHITECTURE, ExampleDecoder, ExampleEngram, ExampleHybrid, ExampleMoe, TempDir, tiny_model,
+    EXAMPLE_ARCHITECTURE, ExampleCombined, ExampleDecoder, ExampleEngram, ExampleHybrid, ExampleMoe, TempDir,
+    tiny_model,
 };
 use serde_json::{Value, json};
 use std::{
@@ -281,9 +282,9 @@ fn converts_hugging_face_folders() {
     let d = TempDir::new().unwrap();
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../iris-testkit/tests/fixtures");
     let all = registry().with("moe", ExampleMoe).with("engram", ExampleEngram).with("dense", ExampleDecoder);
-    let all = all.with("hybrid", ExampleHybrid);
+    let all = all.with("hybrid", ExampleHybrid).with("combined", ExampleCombined);
     let q8 = iris_store::Format::Q8;
-    for name in ["dense", "moe", "engram", "hybrid"] {
+    for name in ["dense", "moe", "engram", "hybrid", "combined"] {
         let src = d.0.join(name);
         std::fs::create_dir(&src).unwrap();
         let reference = std::fs::read(fixtures.join(format!("{name}.json"))).unwrap();
@@ -306,14 +307,14 @@ fn converts_hugging_face_folders() {
         ..Default::default()
     };
     let e = Engine::start(None, all, c).unwrap();
-    for name in ["dense", "moe", "engram", "hybrid"] {
+    for name in ["dense", "moe", "engram", "hybrid", "combined"] {
         let ask = json!({ "model": name, "format": { "regex": "[a-z ]{400}" } });
         // Long enough to need several steps, then again from the cache.
         let prompt = "The old mine creaked at night. ".repeat(8);
         let (a, _) = run(&e, request(&prompt, 12, ask.clone()));
         let (b, done) = run(&e, request(&prompt, 12, ask.clone()));
         assert_eq!((a.len(), &a), (12, &b), "{name}");
-        if name != "hybrid" {
+        if !["hybrid", "combined"].contains(&name) {
             assert_eq!(done.cached_tokens, prompt.len() - 1);
             continue;
         }
