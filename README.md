@@ -1,6 +1,8 @@
 # Iris
 
-An LLM inference server for games, written in Rust. It runs on another machine over your network (or in the
+An LLM inference server for any dynamic system in a game, written in Rust. Your game sends a request, and gets back text or
+structured data it can act on: a generated event, an item, a quest, a decision, a line of dialogue. What it is used for is up to
+you; nothing in Iris assumes one kind of feature. It runs on another machine over your network (or in the
 cloud), so it never competes with your game for VRAM or frame time.
 
 - **Any Vulkan 1.3 GPU.** Fast paths for GPUs with matrix hardware, a fallback for the rest.
@@ -8,8 +10,9 @@ cloud), so it never competes with your game for VRAM or frame time.
 - **Larger than VRAM.** Mixture-of-experts models keep their experts in system RAM and the busy ones in VRAM, at good speed.
   Dense models can spill over too, but become much slower.
 - **Tables on disk.** Engram tables are read straight from the SSD and take no VRAM or RAM.
-- **Baked prompts.** Process a character's backstory once; every later request skips it, even after a restart.
-- **Structured output.** Replies held to a JSON Schema, a list of choices, a regex or a grammar, unless cut off by a limit.
+- **Baked prompts.** Process a feature's fixed instructions once, such as rules, lore or an item catalogue; every later request
+  skips them, even after a restart.
+- **Structured output.** Results your game can read directly, held to a JSON Schema, a list of choices, a regex or a grammar, unless cut off by a limit.
 - **Many players at once.** Requests share each GPU step, with priorities, deadlines and cancellation.
 
 **Status: early.** Dense, mixture-of-experts, Engram, looped, linear-attention (hybrid) and sparse-attention models work. It has been tested
@@ -28,8 +31,8 @@ cargo run --release -p iris-server --example demo serve
 
 ```sh
 curl localhost:7878/v1/generate -H 'Content-Type: application/json' -d '{
-  "model": "demo", "prompt": "The guard sees you.",
-  "format": {"choice": ["attack", "greet", "ignore"]}
+  "model": "demo", "prompt": "The players have won three fights in a row. The next event is:",
+  "format": {"choice": ["ambush", "storm", "merchant", "calm"]}
 }'
 ```
 
@@ -117,8 +120,8 @@ cargo run --release -- serve config.json
 }
 ```
 
-Every setting is optional. `seqs` is how many requests run at once, and `seqs` × `ctx` sets how much VRAM conversations
-take. `vram_mb` limits each model's VRAM; the rest of its weights stay in system RAM. `precision` can be `fast` or `precise`. All
+Every setting is optional. `seqs` is how many requests run at once, and `seqs` × `ctx` sets how much VRAM requests in
+progress take. `vram_mb` limits each model's VRAM; the rest of its weights stay in system RAM. `precision` can be `fast` or `precise`. All
 settings are documented in [`Config`](crates/iris-runtime/src/engine.rs).
 
 Iris won't listen beyond your own machine without a token. It doesn't encrypt traffic itself, so on the internet put it

@@ -1,6 +1,6 @@
 # Iris architecture
 
-Iris is an open-source LLM inference server, written in Rust, for games. It runs on a different
+Iris is an open-source LLM inference server, written in Rust, for any dynamic system in a game. It runs on a different
 machine from the game (LAN in development, cloud in production), so it never competes with the
 game for VRAM or frame time. The Unreal plugin will live in its own repository and talk to Iris
 over the network protocol described here.
@@ -266,15 +266,15 @@ token, from a Samsung PM9C1a SSD:
 The first row of prefill includes GPU warm-up, which is why the last column is faster than the first. Reading one token's 16
 rows takes 0.4 ms (median) and 0.7 ms (99th percentile); 256 tokens' rows take 20 ms.
 
-**A real model:** Qwen2.5-1.5B-Instruct through the server, with a character description of 246 tokens:
+**A real model:** Qwen2.5-1.5B-Instruct through the server, with 246 tokens of fixed instructions:
 
 | | 8-bit | 4-bit |
 |---|---|---|
 | First word, new prompt | 143 ms | 88 ms |
-| First word, baked character | 29 ms | 25 ms |
-| One player | 79 tokens/s | 95 tokens/s |
-| 8 players at once: slowest first word | 154 ms | 147 ms |
-| 8 players at once: total | 158 tokens/s | 149 tokens/s |
+| First word, instructions baked | 29 ms | 25 ms |
+| One request | 79 tokens/s | 95 tokens/s |
+| 8 requests at once: slowest first word | 154 ms | 147 ms |
+| 8 requests at once: total | 158 tokens/s | 149 tokens/s |
 
 ## Latency through the full engine
 
@@ -287,8 +287,8 @@ token per character, so real models need several times fewer tokens for the same
 | First token after a 1,014-token prompt | 428 ms |
 | The same with the first 1,008 tokens baked, first use after loading | 91 ms |
 | The same, already in VRAM | 12 ms |
-| 16 players sharing a character: slowest first token | 228 ms |
-| 16 players: total | 438 tokens/s |
+| 16 requests sharing instructions: slowest first token | 228 ms |
+| 16 requests: total | 438 tokens/s |
 
 ## Correctness
 

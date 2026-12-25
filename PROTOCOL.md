@@ -16,19 +16,19 @@ libraries, including Unreal's, answer pings by themselves.
 ### You send
 
 `open` loads a model and keeps it loaded until `close` or the connection ends. Send it as early as you can, for example
-when the player walks up to the shop and not when they press the button.
+when a menu starts to open or a level loads, and not when the first request is due.
 
 ```json
-{"type": "open", "model": "npc"}
-{"type": "close", "model": "npc"}
+{"type": "open", "model": "small"}
+{"type": "close", "model": "small"}
 ```
 
 `generate` starts a request. `id` is yours to choose and must not be in use on this connection. The model loads by itself
 if it has to.
 
 ```json
-{"type": "generate", "id": "42", "model": "npc", "prefix": "mira", "prompt": "Player: Any work for me?\nMira:",
- "max_tokens": 80, "stop": ["\n"]}
+{"type": "generate", "id": "42", "model": "small", "prefix": "event-rules",
+ "prompt": "Zone: harbour. Players: 4. Last event: storm.\nNext event:", "max_tokens": 80, "stop": ["\n"]}
 ```
 
 `cancel` stops a request. It still ends with `done`.
@@ -40,8 +40,8 @@ if it has to.
 ### You receive
 
 ```json
-{"type": "model", "model": "npc", "state": "ready", "error": null}
-{"type": "text", "id": "42", "text": " Aye, the"}
+{"type": "model", "model": "small", "state": "ready", "error": null}
+{"type": "text", "id": "42", "text": " A smuggler's"}
 {"type": "done", "id": "42", "reason": "stop", "prompt_tokens": 412, "cached_tokens": 400, "output_tokens": 31,
  "forced_tokens": 0, "first_token_ms": 14.2, "total_ms": 371.0}
 {"type": "error", "id": "42", "error": {"code": "busy", "message": "256 requests are already waiting"}}
@@ -111,7 +111,7 @@ Grammars use [llguidance's Lark syntax](https://github.com/guidance-ai/llguidanc
 | `GET /v1/models` | Every model: `name`, `state`, `bytes`, `spilled` (bytes in system memory for lack of VRAM), `leases`, `running`, `waiting`, `prefixes`, `error` |
 | `POST /v1/models/{model}/prewarm` | Starts loading. Body `{"level": "warm"}` stops at system memory |
 | `POST /v1/models/{model}/unload` | Frees it now. Its requests end with `unloaded` |
-| `POST /v1/models/{model}/prefixes` | Bakes a prompt: `{"name": "mira", "prompt": "..."}`, or `messages`. Returns when done |
+| `POST /v1/models/{model}/prefixes` | Bakes a prompt: `{"name": "event-rules", "prompt": "..."}`, or `messages`. Returns when done |
 | `DELETE /v1/models/{model}/prefixes/{name}` | Deletes it |
 | `GET /health` | `ok`. Needs no token |
 
@@ -120,7 +120,7 @@ Failures have an HTTP error status and the body `{"error": {"code": "...", "mess
 ## Reusing prompts
 
 Iris finds the longest start of your prompt that it has already processed and skips it, so **put what stays the same
-first**: rules, then the character, then the conversation, then the newest line. Follow-ups in a conversation are fast
+first**: rules, then reference data, then the current situation, then the request itself. Follow-ups in a conversation are fast
 without any setup, as long as you resend it unchanged.
 
 Bake the parts that are always the same. A baked prompt is saved to disk and survives restarts. It has to be baked again

@@ -50,45 +50,45 @@ fn main() -> Result<()> {
     println!("system memory to VRAM: {:.2} s", load(&e, Level::Ready, State::Ready)?);
 
     let words = json!({ "regex": "[a-z ]{1000}" });
-    let lore = "The smith of Oakvale never leaves the forge after dark. ".repeat(18); // 1,008 tokens
-    let (_r, rx) = send(&e, json!({ "prompt": format!("{lore}Hello?"), "max_tokens": 1, "format": words }))?;
+    let rules = "A zone gets one major event at a time, by day or night. ".repeat(18); // 1,008 tokens
+    let (_r, rx) = send(&e, json!({ "prompt": format!("{rules}Begin."), "max_tokens": 1, "format": words }))?;
     println!("first token after a 1,014-token prompt: {:.0} ms", wait(&rx).first_token_ms.unwrap());
     e.unload("large")?;
     load(&e, Level::Ready, State::Ready)?;
     let (tx, rx) = channel();
-    let _r = e.bake("large", "smith", &Prompt::Prompt(lore), None, move |v| _ = tx.send(v))?;
+    let _r = e.bake("large", "rules", &Prompt::Prompt(rules), None, move |v| _ = tx.send(v))?;
     println!("baking it: {:.0} ms", wait(&rx).total_ms);
     e.unload("large")?;
     load(&e, Level::Ready, State::Ready)?;
     for name in ["baked, first use after loading", "baked, already in VRAM"] {
-        let (_r, rx) = send(&e, json!({ "prefix": "smith", "prompt": "Hello?", "max_tokens": 1, "format": words }))?;
+        let (_r, rx) = send(&e, json!({ "prefix": "rules", "prompt": "Begin.", "max_tokens": 1, "format": words }))?;
         println!("first token, {name}: {:.0} ms", wait(&rx).first_token_ms.unwrap());
     }
 
     let schema = json!({
-        "type": "object", "additionalProperties": false, "required": ["action", "target", "say", "mood"],
+        "type": "object", "additionalProperties": false, "required": ["event", "zone", "announcement", "danger"],
         "properties": {
-            "action": { "enum": ["trade", "attack", "flee", "talk"] }, "target": { "enum": ["player", "guard"] },
-            "say": { "type": "string", "minLength": 40, "maxLength": 40 }, "mood": { "enum": ["calm", "angry"] },
+            "event": { "enum": ["storm", "raid", "market", "calm"] }, "zone": { "enum": ["harbour", "forest"] },
+            "announcement": { "type": "string", "minLength": 40, "maxLength": 40 }, "danger": { "enum": ["low", "high"] },
         },
     });
-    let (_r, rx) = send(&e, json!({ "prefix": "smith", "prompt": "Decide:", "format": { "json_schema": schema } }))?;
+    let (_r, rx) = send(&e, json!({ "prefix": "rules", "prompt": "Decide:", "format": { "json_schema": schema } }))?;
     let d = wait(&rx);
-    println!("JSON decision: {} tokens, {} forced, {:.0} ms", d.output_tokens, d.forced_tokens, d.total_ms);
+    println!("JSON result: {} tokens, {} forced, {:.0} ms", d.output_tokens, d.forced_tokens, d.total_ms);
 
-    for players in [1, 4, 16] {
+    for requests in [1, 4, 16] {
         let ask = |i: usize| {
             send(
                 &e,
-                json!({ "prefix": "smith", "prompt": format!("Player {i} says hi."), "max_tokens": 100, "format": words }),
+                json!({ "prefix": "rules", "prompt": format!("Zone {i}, midnight."), "max_tokens": 100, "format": words }),
             )
         };
         let t = Instant::now();
-        let all = (0..players).map(ask).collect::<Result<Vec<_>>>()?;
+        let all = (0..requests).map(ask).collect::<Result<Vec<_>>>()?;
         let done: Vec<_> = all.iter().map(|(_, rx)| wait(rx)).collect();
         let total = done.iter().map(|d| d.output_tokens).sum::<usize>() as f32 / t.elapsed().as_secs_f32();
         let slowest = done.iter().filter_map(|d| d.first_token_ms).fold(0.0, f32::max);
-        println!("{players:>2} players: slowest first token {slowest:.0} ms, {total:.0} tokens/s in total");
+        println!("{requests:>2} requests: slowest first token {slowest:.0} ms, {total:.0} tokens/s in total");
     }
     Ok(())
 }
