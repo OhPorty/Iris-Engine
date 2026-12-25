@@ -73,10 +73,10 @@ its own, next to Iris, with a `main` that registers it and calls `iris_server::m
 
 What a sequence carries between steps comes in three kinds, each kept per loop pass:
 
-- **Attention:** keys and values of every token, in 16 bits. Can be cut back to any earlier token.
 - **Attention:** keys and values of every position, in 8 bits with a 16-bit scale for every 32 values (`kv_bits`). With LFM3-1.7B
   perplexity goes from 25.23 to 25.24, and prefill at 26,000 tokens from 2,490 to 2,440 tokens/s. Matrix hardware can't
-  multiply 8-bit by 16-bit numbers, so blocks of 32 positions are unpacked for a pair of heads at a time.
+  multiply 8-bit by 16-bit numbers, so blocks of 32 positions are unpacked for a pair of heads at a time. Can be cut back to
+  any earlier token.
 - **Convolution:** recent inputs. Models that can be cut back keep what the convolution can reach plus
   4,096 positions, so a conversation can drop up to that many tokens; otherwise only what it can still reach is kept.
 - **Recurrent:** a fixed amount of numbers rewritten at every token, as in linear attention.
@@ -117,7 +117,7 @@ can tie, because negative ones count as zero; the earliest block then wins.
 
 **Parallel residual streams** (hyper-connections) need nothing special: a value can be repeated, gated per stream, and merged.
 
-**Looping.** Loop count is a request setting and part of every cache key. KV is kept per loop by
+**Looping.** Loop count is a request setting, the model's maximum by default, and part of every cache key. KV is kept per loop by
 default. An adapter may opt in to keeping only the last loop's KV while decoding: with Ouro this
 cut the cache 4x and barely moved GSM8K, but cost 2 points on MATH-500. Sharing KV during prefill cost
 over 10 points on GSM8K [2], so Iris won't offer it.
