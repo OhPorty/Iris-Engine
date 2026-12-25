@@ -4,3 +4,6 @@ target
 models
 cache
 spikes
+config.json
+.env
+.env.*

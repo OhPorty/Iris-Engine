@@ -1,7 +1,28 @@
+# Builds
 target/
+
+# Models and what Iris keeps next to them
 *.gguf
 *.safetensors
 *.iris
-!crates/iris-testkit/tests/fixtures/*.safetensors
+*.iris.part
+*.settings.json
+*.settings.part
 models/
 cache/
+# Tiny random ones for the tests
+!crates/iris-testkit/tests/fixtures/*.safetensors
+
+# Your own settings, which can hold an access token
+/config.json
+.env
+.env.*
+
+# Trial results and logs
+/results*.json
+*.log
+
+# Editors and systems
+.idea/
+.vscode/
+.DS_Store
