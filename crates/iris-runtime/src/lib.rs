@@ -1,6 +1,7 @@
 //! Runs models for a game: loads them on demand, shares each GPU step between requests, reuses
 //! prompts that have already been processed, and unloads what nobody is using.
 mod convert;
+mod draft;
 mod engine;
 mod sample;
 mod settings;

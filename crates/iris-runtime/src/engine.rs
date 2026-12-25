@@ -1,6 +1,7 @@
 //! The engine thread: owns every model on one GPU and decides what each step works on.
 use crate::{
     Registry,
+    draft::{self, Pace},
     sample::{Sampler, Sampling},
     settings::Limits,
     text::{Format, Message, Text},
@@ -68,6 +69,9 @@ pub struct Config {
     /// "auto", "fast" (8-bit layer inputs) or "precise" (16-bit; prompts are slower). Automatic means
     /// precise for models with linear attention and fast for the rest.
     pub precision: Precision,
+    /// Looped models write faster by guessing a few tokens with the fewest loops and checking them with all of them in
+    /// one step. Results stay the same. Only used while it helps.
+    pub draft: bool,
     /// Bits per value for attention's cache of keys and values: 8 or 16. 8 takes about half the memory.
     pub kv_bits: u8,
 }
@@ -88,7 +92,29 @@ impl Default for Config {
             vram_mb: None,
             table_cache_mb: 64,
             precision: Precision::Auto,
+            draft: true,
             kv_bits: 8,
+        }
+    }
+}
+
+impl Config {
+    /// How to load a model with these limits.
+    pub(crate) fn options(&self, plan: &Plan, limits: Limits) -> Options {
+        Options {
+            seqs: limits.seqs,
+            ctx: limits.ctx,
+            batch: self.batch,
+            precision: match self.precision {
+                Precision::Auto => iris_gpu::Precision::Auto,
+                Precision::Fast => iris_gpu::Precision::Fast,
+                Precision::Precise => iris_gpu::Precision::Precise,
+            },
+            guesses: self.draft && draft::loops(plan).is_some(),
+            kv8: self.kv_bits == 8,
+            table_cache: self.table_cache_mb << 20,
+            vram: self.vram_mb.map(|m| (m.max(0.0) * 1048576.0) as u64),
+            ..Default::default()
         }
     }
 }
@@ -173,6 +199,8 @@ pub struct Done {
     pub output_tokens: usize,
     /// Output tokens dictated by the format, which cost almost nothing.
     pub forced_tokens: usize,
+    /// Output tokens that were guessed correctly with fewer loops, which saved a step each.
+    pub guessed_tokens: usize,
     /// Milliseconds from the request to the first new text, including any model loading.
     pub first_token_ms: Option<f32>,
     pub total_ms: f32,
@@ -712,6 +740,9 @@ struct Active {
     prompt: usize,
     cached: usize,
     forced: usize,
+    guessed: usize,
+    /// How often a guess for this request has been right lately.
+    luck: f32,
     first: Option<Instant>,
     writer: Writer,
 }
@@ -762,6 +793,7 @@ struct Model {
     slots: Vec<Slot>,
     /// Results of the last step, kept to reuse their memory.
     rows: Vec<Vec<f32>>,
+    pace: Pace,
     clock: u64,
     /// When the model was last needed.
     used: Instant,
@@ -805,7 +837,8 @@ impl Model {
             }
         }
         self.release(&a);
-        (a.job.sink)(Event::Done(done(&a.job, reason, a.prompt, a.cached, a.forced, a.first)));
+        let done = done(&a.job, reason, a.prompt, a.cached, a.first);
+        (a.job.sink)(Event::Done(Done { forced_tokens: a.forced, guessed_tokens: a.guessed, ..done }));
     }
 
     /// Frees a conversation's slot, keeping its state for a follow-up.
@@ -828,14 +861,15 @@ impl Model {
     }
 }
 
-fn done(job: &Job, reason: Reason, prompt: usize, cached: usize, forced: usize, first: Option<Instant>) -> Done {
+fn done(job: &Job, reason: Reason, prompt: usize, cached: usize, first: Option<Instant>) -> Done {
     let ms = |t: Instant| (t - job.start).as_secs_f32() * 1e3;
     Done {
         reason,
         prompt_tokens: prompt,
         cached_tokens: cached,
         output_tokens: job.tokens.len() - prompt,
-        forced_tokens: forced,
+        forced_tokens: 0,
+        guessed_tokens: 0,
         first_token_ms: first.map(ms),
         total_ms: ms(Instant::now()),
     }
@@ -911,6 +945,7 @@ impl Worker {
                 active: vec![],
                 slots: vec![],
                 rows: vec![],
+                pace: Pace::default(),
                 clock: 0,
                 used: Instant::now(),
                 error: None,
@@ -1028,7 +1063,7 @@ impl Worker {
             let limits = m.info.ready.try_lock().ok().and_then(|p| p.as_ref().map(|p| (p.plan.clone(), p.limits)));
             let size = size
                 + limits.map_or(0, |(p, l)| {
-                    l.seqs as u64 * iris_gpu::conversation_bytes(&p, l.ctx, self.shared.config.kv_bits == 8)
+                    l.seqs as u64 * iris_gpu::conversation_bytes(&p, &self.shared.config.options(&p, l))
                 });
             if self.gpu.free_vram() < size + size / 4 + (512 << 20) {
                 for (_, o) in self.models.iter_mut().filter(|(n, o)| *n != name && o.hot.is_some() && o.idle()) {
@@ -1066,22 +1101,10 @@ impl Worker {
                 if level == Level::Warm {
                     return Ok(None);
                 }
-                let precision = match c.precision {
-                    Precision::Auto => iris_gpu::Precision::Auto,
-                    Precision::Fast => iris_gpu::Precision::Fast,
-                    Precision::Precise => iris_gpu::Precision::Precise,
-                };
-                let mut opt = Options {
-                    seqs: prepared.limits.seqs,
-                    ctx: prepared.limits.ctx,
-                    batch: c.batch,
-                    precision,
-                    kv8: c.kv_bits == 8,
-                    table_cache: c.table_cache_mb << 20,
-                    vram: c.vram_mb.map(|m| (m.max(0.0) * 1048576.0) as u64),
-                    ..Default::default()
-                };
+                let mut opt = c.options(&prepared.plan, prepared.limits);
                 let store = out.store.as_ref().unwrap();
+                // Guessing helps less than having the weights in VRAM.
+                opt.guesses &= GpuModel::fits(&gpu, &prepared.plan, store.size(), &opt);
                 opt.seqs = GpuModel::fitting_seqs(&gpu, &prepared.plan, store.size(), &opt)?;
                 Ok(Some(Box::new(GpuModel::load(&gpu, (*prepared.plan).clone(), store, opt)?)))
             })();
@@ -1110,6 +1133,7 @@ impl Worker {
                 if let Some(h) = &hot {
                     m.slots = (0..h.options().seqs).map(|_| Slot::default()).collect();
                     m.hot = hot;
+                    m.pace = Pace::default();
                     m.retried = false;
                 }
                 m.used = Instant::now();
@@ -1189,7 +1213,7 @@ impl Worker {
         for i in (0..m.queue.len()).rev() {
             if let Some(r) = over(&m.queue[i]) {
                 let j = m.queue.remove(i);
-                (j.sink)(Event::Done(done(&j, r, j.tokens.len(), 0, 0, None)));
+                (j.sink)(Event::Done(done(&j, r, j.tokens.len(), 0, None)));
                 m.used = now;
             }
         }
@@ -1263,6 +1287,7 @@ impl Worker {
                 _ => (oldest, 0),
             };
             m.slots[slot] = Slot { tokens: vec![], loops: job.loops, busy: true, used: 0 };
+            let formatted = matches!(job.work, Work::Generate { matcher: Some(_), .. });
             let prompt = job.tokens.len();
             m.active.push(Active {
                 job,
@@ -1271,6 +1296,8 @@ impl Worker {
                 prompt,
                 cached,
                 forced: 0,
+                guessed: 0,
+                luck: m.pace.luck(formatted),
                 first: None,
                 writer: Writer::default(),
             });
@@ -1324,6 +1351,9 @@ impl Worker {
             room -= n;
         }
         share.retain(|s| s.1 > 0);
+        if Self::draft(m, &share, loops, config.shared_batch.min(config.batch))? {
+            return Ok(());
+        }
         let mut batch = vec![];
         for &(i, n) in &share {
             let a = &m.active[i];
@@ -1351,7 +1381,10 @@ impl Worker {
         }
         let hot = m.hot.as_mut().unwrap();
         hot.expect(&next);
+        let start = Instant::now();
         hot.forward_into(&batch, loops, &mut m.rows)?;
+        m.pace.step(batch.len(), start.elapsed());
+
         let mut rows = m.rows.iter_mut();
 
         let mut ended = vec![];
@@ -1384,6 +1417,145 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Lets requests that are writing guess their next few tokens with fewer loops and checks all of them in one step.
+    /// Returns false, having done nothing, if that isn't possible now or wouldn't be faster.
+    fn draft(m: &mut Model, share: &[(usize, usize)], loops: Option<usize>, room: usize) -> Result<bool> {
+        let hot = m.hot.as_mut().unwrap();
+        let ctx = hot.options().ctx;
+        let few = draft::loops(hot.plan()).filter(|&n| hot.options().guesses && loops.is_some_and(|l| l > n));
+        let Some(few) = few else { return Ok(false) };
+        let ready = |&(i, n): &(usize, usize)| {
+            let a = &m.active[i];
+            matches!(a.job.work, Work::Generate { .. }) && a.done >= a.prompt && a.done + n == a.job.tokens.len()
+        };
+        let pending: usize = share.iter().map(|s| s.1).sum();
+        if share.is_empty() || pending >= iris_gpu::FEW.min(room) || !share.iter().all(ready) {
+            return Ok(false);
+        }
+        let most = (iris_gpu::FEW.min(room) - pending) / share.len();
+        let luck = share.iter().map(|s| m.active[s.0].luck).sum::<f32>() / share.len() as f32;
+        let count = m.pace.best(share.len(), pending, most, luck);
+        if count == 0 {
+            return Ok(false);
+        }
+
+        // Guess, keeping to the format, whose state is taken back afterwards.
+        let mut guesses: Vec<Vec<u32>> = vec![vec![]; share.len()];
+        let mut sent: Vec<usize> = vec![0; share.len()];
+        let mut live = vec![true; share.len()];
+        let start = Instant::now();
+        let mut rounds = 0;
+        while live.iter().any(|l| *l) {
+            let mut batch = vec![];
+            for (j, &(i, n)) in share.iter().enumerate().filter(|(j, _)| live[*j]) {
+                let a = &m.active[i];
+                let first = if rounds == 0 { a.done } else { a.done + n + sent[j] };
+                let all = a.job.tokens[a.done..].iter().chain(&guesses[j]).copied();
+                let new: Vec<u32> = all.skip(first - a.done).collect();
+                let last = new.len() - 1;
+                batch.extend(new.iter().enumerate().map(|(k, &id)| Token {
+                    id,
+                    seq: a.slot as u32,
+                    pos: (first + k) as u32,
+                    logits: k == last,
+                }));
+                sent[j] = guesses[j].len();
+            }
+            hot.guess(&batch, Some(few), rounds > 0, &mut m.rows)?;
+            rounds += 1;
+            let mut rows = m.rows.iter_mut();
+            for (j, &(i, _)) in share.iter().enumerate().filter(|(j, _)| live[*j]).collect::<Vec<_>>() {
+                let a = &mut m.active[i];
+                let row = rows.next().context("a guess is missing")?;
+                let room = count.min(ctx - 1 - a.job.tokens.len());
+                let Work::Generate { matcher, sampler, .. } = &mut a.job.work else { unreachable!() };
+                let recent = [&a.job.tokens[a.prompt..], &guesses[j]].concat();
+                let token = match matcher {
+                    Some(f) => match f.compute_mask() {
+                        Ok(mask) => sampler.likeliest(row, &recent, |t| mask.is_allowed(t)),
+                        Err(_) => None,
+                    },
+                    None => sampler.likeliest(row, &recent, |_| true),
+                };
+                live[j] = false;
+                let Some(token) = token.filter(|t| guesses[j].len() < room && !a.job.text.ends.contains(t)) else {
+                    continue;
+                };
+                guesses[j].push(token);
+                if let Some(f) = matcher {
+                    if f.consume_token(token).is_err() {
+                        guesses[j].pop();
+                        continue;
+                    }
+                    let mut fixed = f.compute_ff_tokens();
+                    fixed.truncate(room - guesses[j].len());
+                    if f.consume_tokens(&fixed).is_ok() {
+                        guesses[j].extend(fixed);
+                    }
+                    if f.is_stopped() {
+                        continue;
+                    }
+                }
+                live[j] = guesses[j].len() < room;
+            }
+        }
+        for (&(i, _), g) in share.iter().zip(&guesses) {
+            if let Work::Generate { matcher: Some(f), .. } = &mut m.active[i].job.work {
+                f.rollback(g.len()).map_err(|e| anyhow!("taking back guesses: {e}"))?;
+            }
+        }
+        m.pace.guessing(share.len(), rounds, start.elapsed());
+
+        // Check: every guess is followed by what all loops would have written there.
+        let mut batch = vec![];
+        for (&(i, n), g) in share.iter().zip(&guesses) {
+            let a = &m.active[i];
+            let all = a.job.tokens[a.done..].iter().chain(g);
+            batch.extend(all.enumerate().map(|(k, &id)| Token {
+                id,
+                seq: a.slot as u32,
+                pos: (a.done + k) as u32,
+                logits: k + 1 >= n,
+            }));
+        }
+        let start = Instant::now();
+        hot.check(&batch, loops, &mut m.rows)?;
+        m.pace.step(batch.len(), start.elapsed());
+        let mut rows = m.rows.iter_mut();
+        let mut ended = vec![];
+        for (&(i, _), g) in share.iter().zip(&guesses) {
+            let a = &mut m.active[i];
+            let rows: Vec<_> = rows.by_ref().take(g.len() + 1).collect();
+            let start = a.job.tokens.len();
+            // Row k says what comes after k right guesses. The format may add several tokens at once.
+            let (mut k, mut known, mut reason) = (0, 0, None);
+            let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
+            while let Some(row) = rows.get_mut(k).and_then(Option::take) {
+                reason = advance(a, row, ctx)?;
+                let new = &a.job.tokens[start..];
+                known = new.iter().zip(g).take_while(|(a, b)| a == b).count();
+                if reason.is_some() || known < new.len() {
+                    break;
+                }
+                k = known;
+            }
+            let formatted = matches!(a.job.work, Work::Generate { matcher: Some(_), .. });
+            // Everything up to the last right guess has been processed.
+            hot.settle(a.slot, start + known)?;
+            a.done = start + known;
+            a.guessed += known;
+            for k in 0..g.len().min(known + 1) {
+                m.pace.learn(formatted, &mut a.luck, k < known);
+            }
+            if let Some(r) = reason {
+                ended.push((i, r));
+            }
+        }
+        ended.sort_by_key(|e| std::cmp::Reverse(e.0));
+        ended.into_iter().for_each(|(i, r)| m.end(i, r));
+        Ok(true)
     }
 
     fn finish_bake(shared: &Shared, m: &mut Model, i: usize) -> Result<()> {

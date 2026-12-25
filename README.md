@@ -104,7 +104,7 @@ original model next to it, and add `gguf_name` to the adapter, because GGUF file
 What an adapter can use today: attention with shared key/value heads, with or without rotary positions (full or partial), query/key normalization,
 gating and sliding windows; sparse attention over scored blocks; linear attention (gated DeltaNet, also with several updates per token); parallel residual streams; RMS norm, linear layers, biases, feed-forward layers, mixture of experts, on-disk n-gram
 tables (Engram), causal depthwise convolutions, gating, common activations, scaling, tied embeddings, and looped blocks with vectors that depend on the pass. Matrix
-input widths must be multiples of 32 and head sizes multiples of 8. Not available yet: layer norm, and vision
+input widths must be multiples of 32 and head sizes multiples of 8. Not available yet: multi-token prediction (MTP) heads, layer norm, and vision
 or audio input.
 
 ### 8 or 4 bits?

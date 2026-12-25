@@ -4,8 +4,8 @@ use iris_runtime::{
     context, set_context,
 };
 use iris_testkit::{
-    EXAMPLE_ARCHITECTURE, ExampleCombined, ExampleDecoder, ExampleEngram, ExampleHybrid, ExampleMoe, TempDir,
-    tiny_model,
+    EXAMPLE_ARCHITECTURE, EXAMPLE_LOOPED, ExampleCombined, ExampleDecoder, ExampleEngram, ExampleHybrid, ExampleLooped,
+    ExampleMoe, TempDir, tiny_looped_model, tiny_model,
 };
 use serde_json::{Value, json};
 use std::{
@@ -14,7 +14,7 @@ use std::{
 };
 
 fn registry() -> Registry {
-    Registry::new().with(EXAMPLE_ARCHITECTURE, ExampleDecoder)
+    Registry::new().with(EXAMPLE_ARCHITECTURE, ExampleDecoder).with(EXAMPLE_LOOPED, ExampleLooped)
 }
 
 fn start(dir: &TempDir, change: impl FnOnce(&mut Config)) -> Engine {
@@ -441,4 +441,49 @@ fn fewer_requests_run_at_once_if_memory_is_short() {
     let (_r, rx) = send(&e, request("Too big.", 5, letters()));
     assert_eq!(wait(&rx).unwrap_err(), ErrorCode::Internal);
     assert!(e.status().unwrap()[0].error.as_ref().unwrap().contains("a context of 8192 tokens"));
+}
+
+/// Guessing with fewer loops may only change how fast a looped model writes.
+#[test]
+fn drafting_changes_nothing_but_speed() {
+    let dir = TempDir::new().unwrap();
+    tiny_looped_model(&dir.0.join("tiny.iris"), 3).unwrap();
+    let object = json!({ "type": "object", "additionalProperties": false, "required": ["name", "kinds", "price"], "properties": {
+        "name": { "type": "string", "maxLength": 12 }, "kinds": { "type": "array", "items": { "enum": ["rare", "raw"] }, "minItems": 1, "maxItems": 4 },
+        "price": { "type": "integer", "minimum": 1, "maximum": 900 } } });
+    let asks = [
+        json!({}),
+        letters(),
+        json!({ "format": { "json_schema": object } }),
+        json!({ "format": { "regex": "(yes|no|maybe) [a-c]{3,9}!" } }),
+        json!({ "format": { "regex": "[ab]{60}" }, "stop": ["ba"] }),
+        json!({ "format": { "regex": "[ab]{60}" }, "repetition_penalty": 1.3 }),
+        json!({ "loops": 2 }),
+        json!({ "loops": 1 }),
+    ];
+    let write = |draft: bool| {
+        let e = start(&dir, |c| c.draft = draft);
+        let mut out = vec![];
+        for (i, extra) in asks.iter().enumerate() {
+            for max in [1, 2, 7, 60] {
+                let (text, d) = run(&e, request(&format!("Item {i}: "), max, extra.clone()));
+                assert!(d.output_tokens <= max, "{d:?}");
+                out.push(((text, d.reason, d.output_tokens), d.guessed_tokens));
+            }
+        }
+        // Two at once, and one that goes on from what it wrote.
+        let pair: Vec<_> = (0..2).map(|i| send(&e, request(&format!("Pair {i}: "), 50, letters()))).collect();
+        let texts: Vec<_> = pair.iter().map(|(_r, rx)| wait(rx).unwrap()).collect();
+        let more = format!("Pair 0: {} and", texts[0].0);
+        out.extend(texts.into_iter().map(|(t, d)| ((t, d.reason, d.output_tokens), d.guessed_tokens)));
+        let (text, d) = run(&e, request(&more, 20, letters()));
+        out.push(((text, d.reason, d.output_tokens), d.guessed_tokens));
+        out
+    };
+    let (plain, drafted) = (write(false), write(true));
+    for (i, (a, b)) in plain.iter().zip(&drafted).enumerate() {
+        assert_eq!(a.0, b.0, "request {i}");
+        assert_eq!(a.1, 0);
+    }
+    assert!(drafted.iter().map(|d| d.1).sum::<usize>() > 10, "nothing was guessed");
 }

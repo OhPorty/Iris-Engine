@@ -47,6 +47,11 @@ impl Sampler {
         ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
     }
 
+    /// The token that would be picked at temperature 0.
+    pub fn likeliest(&self, logits: &mut [f32], recent: &[u32], allowed: impl Fn(u32) -> bool) -> Option<u32> {
+        Sampler { opt: Sampling { temperature: 0.0, ..self.opt.clone() }, rng: 0 }.pick(logits, recent, allowed)
+    }
+
     /// `allowed` limits the choice; returns `None` if nothing is possible.
     pub fn pick(&mut self, logits: &mut [f32], recent: &[u32], allowed: impl Fn(u32) -> bool) -> Option<u32> {
         let o = self.opt.clone();

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use iris_cpu::{CpuModel, Round};
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
 use iris_model::{
-    Adapter, Adjust, DeltaNet, Moe, Plan, PlanBuilder, RowPicker, Score, TensorKind, Token, Unary, Value, blocks,
+    Adapter, Adjust, DeltaNet, Loops, Moe, Plan, PlanBuilder, RowPicker, Score, TensorKind, Token, Unary, Value, blocks,
 };
 use iris_store::{Format, Store, Writer, quantize};
 use serde_json::{Value as Json, json};
@@ -645,6 +645,41 @@ fn example_model(path: &Path, seed: u64, format: Format, sizes: [usize; 6]) -> R
     let files: [(&str, &[u8]); 2] =
         [("tokenizer.json", tokenizer.as_bytes()), ("chat_template.jinja", CHAT_TEMPLATE.as_bytes())];
     random_model(&plan, config, &files, path, format, seed)
+}
+
+/// A small looped model, for `ExampleLooped`.
+pub fn tiny_looped_model(path: &Path, seed: u64) -> Result<()> {
+    let config = json!({ "architectures": [EXAMPLE_LOOPED], "vocab_size": 260, "eos_token_id": 257 });
+    let plan = ExampleLooped.plan(&config)?;
+    let tokenizer = byte_tokenizer().to_string();
+    let files: [(&str, &[u8]); 2] =
+        [("tokenizer.json", tokenizer.as_bytes()), ("chat_template.jinja", CHAT_TEMPLATE.as_bytes())];
+    random_model(&plan, config, &files, path, Format::Q8, seed)
+}
+
+pub const EXAMPLE_LOOPED: &str = "ExampleLooped";
+
+/// One layer with a memory that can't be rewound, run up to three times.
+pub struct ExampleLooped;
+impl Adapter for ExampleLooped {
+    fn plan(&self, config: &Json) -> Result<Plan> {
+        let spec = DeltaNet { key_heads: 2, value_heads: 4, key_dim: 16, value_dim: 24, updates: 1 };
+        let mut b = PlanBuilder::new(size(config, "vocab_size")?);
+        let x = b.embed("embed", 64);
+        let x = b.repeat(Loops { min: 1, max: 3 }, x, |b, x| {
+            let h = b.rms_norm(x, "n1", 1e-6);
+            let a = blocks::RotaryAttention { heads: 4, kv_heads: 2, head_dim: 16, theta: 1e4, ..Default::default() };
+            let h = blocks::rotary_attention(b, h, "attn", &a);
+            let x = b.add(x, h);
+            let h = b.rms_norm(x, "n2", 1e-6);
+            let h = blocks::gated_delta_net(b, h, "linear", spec, 4, 1e-6);
+            let x = b.add(x, h);
+            b.rms_norm(x, "out", 1e-6)
+        });
+        let x = b.outputs(x);
+        let logits = b.linear(x, "embed", size(config, "vocab_size")?);
+        b.finish(logits)
+    }
 }
 
 /// A temporary folder, removed on drop.

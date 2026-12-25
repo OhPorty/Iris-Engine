@@ -600,3 +600,99 @@ fn loop_dependent_parts_agree() {
         }
     })
 }
+
+/// Guessing and checking must leave no trace: whatever was guessed, the rest is as if it had never happened.
+#[test]
+fn wrong_guesses_leave_no_trace() {
+    on_gpu(|| {
+        let loops = Loops { min: 1, max: 3 };
+        let build = |recurrent: bool| {
+            let spec = DeltaNet { key_heads: 2, value_heads: 4, key_dim: 16, value_dim: 24, updates: 1 };
+            let mut b = PlanBuilder::new(200);
+            let layer = |b: &mut PlanBuilder, x, name: &str| {
+                let h = b.rms_norm(x, &format!("{name}.n1"), 1e-6);
+                let a =
+                    blocks::RotaryAttention { heads: 4, kv_heads: 2, head_dim: 16, theta: 1e4, ..Default::default() };
+                let h = blocks::rotary_attention(b, h, &format!("{name}.attn"), &a);
+                let x = b.add(x, h);
+                let h = b.rms_norm(x, &format!("{name}.n2"), 1e-6);
+                let h = if recurrent {
+                    blocks::gated_delta_net(b, h, &format!("{name}.linear"), spec, 4, 1e-6)
+                } else {
+                    b.conv(h, &format!("{name}.conv"), 4, 1)
+                };
+                b.add(x, h)
+            };
+            let x = b.embed("embed", 64);
+            let x = layer(&mut b, x, "in");
+            let x = b.repeat(loops, x, |b, x| {
+                let x = layer(b, x, "loop");
+                b.rms_norm(x, "loop.out", 1e-6)
+            });
+            let x = layer(&mut b, x, "out");
+            let x = b.outputs(x);
+            let logits = b.linear(x, "embed", 200);
+            b.finish(logits).unwrap()
+        };
+        for recurrent in [true, false] {
+            let plan = build(recurrent);
+            let file = Temp::new(&format!("guess-{recurrent}"));
+            random_weights(&plan, &file.0, Format::Q8, 5).unwrap();
+            let store = Store::open(&file.0).unwrap();
+            let token = |seq, pos: u32, salt| Token { id: (pos * 31 + salt) % 200, seq, pos, logits: true };
+            for gpu in gpus() {
+                let opt =
+                    Options { seqs: 2, ctx: 128, precision: Precision::Precise, guesses: true, ..Default::default() };
+                let load = |guesses| GpuModel::load(&gpu, plan.clone(), &store, Options { guesses, ..opt }).unwrap();
+                let (mut plain, mut m) = (load(false), load(true));
+                let prompt: Vec<_> = (0..2).flat_map(|s| (0..20).map(move |p| token(s, p, 0))).collect();
+                plain.forward(&prompt, None).unwrap();
+                m.forward(&prompt, None).unwrap();
+                let (mut at, mut out) = ([20u32, 20], vec![]);
+                let mut same = |a: &[Vec<f32>], b: &[Vec<f32>], what: &str| {
+                    let d = difference(a, b);
+                    assert!(d < EXACT_LIMIT, "{}, recurrent {recurrent}, {what}: {d}", gpu.caps.name);
+                };
+                for round in 0..24u32 {
+                    // Alone with up to 3 guesses, or both with 1 each. `right` of them turn out right.
+                    let (seqs, guesses) =
+                        if round % 3 == 2 { (vec![0, 1], 1) } else { (vec![round % 2], 1 + round % 3) };
+                    let right = round / 3 % (guesses + 1);
+                    let salt = |i: u32| if i <= right { 0 } else { 77 };
+                    // Guesses go one token at a time from the last known one, with a single loop.
+                    for g in 0..guesses {
+                        let batch: Vec<_> =
+                            seqs.iter().map(|&s| token(s, at[s as usize] + g, if g < right { 0 } else { 5 })).collect();
+                        m.guess(&batch, Some(1), g > 0, &mut out).unwrap();
+                    }
+                    let batch: Vec<_> = seqs
+                        .iter()
+                        .flat_map(|&s| (0..=guesses).map(move |i| (s, i)))
+                        .map(|(s, i)| token(s, at[s as usize] + i, salt(i)))
+                        .collect();
+                    m.check(&batch, None, &mut out).unwrap();
+                    for (n, &s) in seqs.iter().enumerate() {
+                        let new: Vec<_> = (0..=right).map(|i| token(s, at[s as usize] + i, 0)).collect();
+                        let want: Vec<_> = new.iter().flat_map(|t| plain.forward(&[*t], None).unwrap()).collect();
+                        let from = n * (guesses as usize + 1);
+                        same(&want, &out[from..=from + right as usize], &format!("round {round}"));
+                        at[s as usize] += right + 1;
+                        m.settle(s as usize, at[s as usize] as usize).unwrap();
+                    }
+                    if round % 7 == 6 {
+                        // Ordinary steps, and moving a sequence, work as before.
+                        let t = [token(0, at[0], 0)];
+                        same(&plain.forward(&t, None).unwrap(), &m.forward(&t, None).unwrap(), "a plain step");
+                        at[0] += 1;
+                        let saved = m.save_state(0, at[0] as usize, None).unwrap();
+                        m.load_state(0, at[0] as usize, None, &saved).unwrap();
+                    }
+                }
+                assert!(
+                    m.settle(0, at[0] as usize + 9).is_err()
+                        && plain.guess(&prompt[..1], None, false, &mut out).is_err()
+                );
+            }
+        }
+    })
+}

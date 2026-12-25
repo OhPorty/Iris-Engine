@@ -43,13 +43,14 @@ if it has to.
 {"type": "model", "model": "small", "state": "ready", "error": null}
 {"type": "text", "id": "42", "text": " A smuggler's"}
 {"type": "done", "id": "42", "reason": "stop", "prompt_tokens": 412, "cached_tokens": 400, "output_tokens": 31,
- "forced_tokens": 0, "first_token_ms": 14.2, "total_ms": 371.0}
+  "forced_tokens": 0, "guessed_tokens": 0, "first_token_ms": 14.2, "total_ms": 371.0}
 {"type": "error", "id": "42", "error": {"code": "busy", "message": "256 requests are already waiting"}}
 ```
 
 - `model` arrives for models you opened, once right away and again on every change. States: `cold` (on disk), `warm` (in
   system memory), `loading`, `ready`. `error` says why loading failed.
 - `text` always holds whole characters. Join the pieces in order.
+- `forced_tokens` were dictated by the format, and `guessed_tokens` were guessed right by a looped model. Both save time.
 - Each request ends with exactly one `done` or `error`. Text received before either is valid.
 - `error` with a null `id` is about a message that doesn't belong to a running request.
 

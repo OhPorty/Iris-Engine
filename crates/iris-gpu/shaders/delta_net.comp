@@ -6,14 +6,14 @@
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint DK = 128; // key size, a multiple of 4
 layout(constant_id = 1) const uint UPDATES = 1; // per token
-layout(push_constant) uniform P { uint qstride, kstride, vstride, bstride, hstride, ystride, heads, share, dv, base, list; };
+layout(push_constant) uniform P { uint qstride, kstride, vstride, bstride, hstride, ystride, heads, share, dv, base, list, copies; };
 layout(binding = 0) readonly buffer Q { vec4 q[]; };
 layout(binding = 1) readonly buffer K { vec4 k[]; };
 layout(binding = 2) readonly buffer V { float v[]; };
 layout(binding = 3) readonly buffer B { float beta[]; };
 layout(binding = 4) readonly buffer G { float decay[]; }; // logarithms, at most 0
 layout(binding = 5) readonly buffer T { Token tokens[]; };
-layout(binding = 6) buffer St { vec4 state[]; }; // [pass and sequence][head][column][DK]
+layout(binding = 6) buffer St { vec4 state[]; }; // [pass and sequence][copy][head][column][DK]
 layout(binding = 7) writeonly buffer Y { float y[]; };
 
 void main() {
@@ -22,7 +22,7 @@ void main() {
     if (c >= dv) return;
     uint first = tokens[list + gl_WorkGroupID.y].id;
     Token t = tokens[first];
-    uint at = (((base + t.seq) * heads + h) * dv + c) * (DK / 4), kh = h / share * (DK / 4);
+    uint size = heads * dv * (DK / 4), seq0 = (base + t.seq) * copies * size + (h * dv + c) * (DK / 4), at = seq0 + t.from * size, kh = h / share * (DK / 4);
     vec4 s[DK / 4];
     for (uint i = 0; i < DK / 4; i++) s[i] = t.pos == 0 ? vec4(0) : state[at + i];
     for (uint n = first; n < first + t.count; n++) {
@@ -38,7 +38,9 @@ void main() {
         }
         float r = 0;
         for (uint i = 0; i < DK / 4; i++) r += dot(s[i], q[n * qstride / 4 + kh + i]);
-        y[n * ystride + h * dv + c] = r;
+                y[n * ystride + h * dv + c] = r;
+        // While guesses are checked, the state is kept after every token, to go on from the last right one.
+        if (tokens[n].to != NONE)
+            for (uint i = 0; i < DK / 4; i++) state[seq0 + tokens[n].to * size + i] = s[i];
     }
-    for (uint i = 0; i < DK / 4; i++) state[at + i] = s[i];
-}
+    }

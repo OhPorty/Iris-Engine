@@ -31,6 +31,8 @@ pub struct Options {
     /// Most tokens processed in one step. Larger batches are split.
     pub batch: usize,
     pub precision: Precision,
+    /// Make room to try tokens and take them back: see [`GpuModel::check`].
+    pub guesses: bool,
     /// Keep attention's keys and values in 8 bits instead of 16, with a scale for every 32.
     pub kv8: bool,
     /// Use cooperative matrices where the GPU has them. Turned off to test the fallback.
@@ -50,6 +52,7 @@ impl Default for Options {
             batch: 256,
             precision: Precision::Auto,
             kv8: true,
+            guesses: false,
             matrix_hardware: true,
             table_cache: 64 << 20,
             vram: None,
@@ -263,6 +266,10 @@ pub struct GpuModel {
     lengths: Vec<usize>,
     /// The most tokens each sequence has held since it last started from nothing.
     peaks: Vec<usize>,
+    /// How far each sequence's latest guesses or tokens being checked went.
+    tried: Vec<usize>,
+    /// Which copy of each sequence's recurrent state is current.
+    current: Vec<usize>,
     /// Tokens expected after the current step; see `expect`.
     upcoming: Vec<Token>,
     /// Tells the GPU that table rows have arrived, and the last value used.
@@ -312,6 +319,14 @@ struct Recorded {
     log: Vec<Shader>,
 }
 
+/// Whether tokens are there to stay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Try {
+    No,
+    Guess { more: bool },
+    Check,
+}
+
 /// Shapes kept before starting over. Decoding repeats a handful; odd prompt lengths add the rest.
 const MAX_RECORDED: usize = 64;
 
@@ -330,21 +345,28 @@ fn cache_len(ctx: usize) -> usize {
 const REWIND: usize = 4096;
 
 /// Up to this many tokens, weights are streamed once for all of them instead of being multiplied in large tiles.
-const FEW: usize = 4;
+pub const FEW: usize = 4;
 
 /// History from which single tokens' attention is worth splitting, and how many workgroups to split it into.
 const LONG: usize = 1024;
 const SPLIT_GROUPS: usize = 128;
 
 /// Positions a convolution's cache holds: what it can reach, plus what may be cut off if sequences can be rewound.
-fn conv_keep(plan: &Plan, reach: usize, ctx: usize) -> usize {
-    if plan.rewindable() { cache_len(ctx).min(reach + REWIND).max(reach) } else { reach }
+fn conv_keep(plan: &Plan, reach: usize, opt: &Options) -> usize {
+    let spare = if plan.rewindable() { REWIND } else { FEW * opt.guesses as usize };
+    cache_len(opt.ctx).min(reach + spare).max(reach)
 }
 
-/// Bytes of VRAM one conversation of up to `ctx` tokens takes.
-pub fn conversation_bytes(plan: &Plan, ctx: usize, kv8: bool) -> u64 {
+/// Copies of recurrent state per sequence: one for each token being checked. The last may replace the one they start from,
+/// because at least the first token always stays.
+fn state_copies(opt: &Options) -> usize {
+    if opt.guesses { FEW } else { 1 }
+}
+
+/// Bytes of VRAM one conversation of up to `opt.ctx` tokens takes.
+pub fn conversation_bytes(plan: &Plan, opt: &Options) -> u64 {
     let of = |s: &iris_model::StateSpec| {
-        let (k, v) = state_bytes(plan, s.kind, ctx, kv8);
+        let (k, v) = state_bytes(plan, s.kind, opt);
         (s.copies * (k + v)) as u64
     };
     plan.states.iter().map(of).sum()
@@ -372,15 +394,16 @@ fn scales_at(heads: usize, ctx: usize, head_dim: usize) -> u64 {
     (heads * cache_len(ctx) * head_dim) as u64
 }
 
-fn state_bytes(plan: &Plan, kind: StateKind, ctx: usize, kv8: bool) -> (usize, usize) {
+fn state_bytes(plan: &Plan, kind: StateKind, opt: &Options) -> (usize, usize) {
+    let (ctx, kv8) = (opt.ctx, opt.kv8);
     match kind {
         StateKind::Attention { kv_heads, head_dim } => {
             let per_head = if in_8_bits(kv8, head_dim) { head_dim + head_dim.div_ceil(32) * 2 } else { head_dim * 2 };
             let n = cache_len(ctx) * kv_heads * per_head;
             (n, n)
         }
-        StateKind::Conv { width, reach } => (conv_keep(plan, reach, ctx) * width * conv_bytes(plan), 0),
-        StateKind::Recurrent { size } => (size * 4, 0),
+        StateKind::Conv { width, reach } => (conv_keep(plan, reach, opt) * width * conv_bytes(plan), 0),
+        StateKind::Recurrent { size } => (size * 4 * state_copies(opt), 0),
         StateKind::Index { dim, block } => {
             let blocks = index_len(ctx, block) / block;
             (blocks * block * dim * 4, blocks * dim * 4)
@@ -698,26 +721,35 @@ impl Recorder<'_> {
     }
 }
 
+/// VRAM for everything but weights and conversations: values between layers, rotation tables, and some slack.
+fn other_bytes(plan: &Plan, weights: u64, opt: &Options) -> u64 {
+    let batch = opt.batch.next_multiple_of(64);
+    let values: usize = plan.slot_widths.iter().map(|&w| batch * stride(w) * 4).sum();
+    let rotation = plan.ops.iter().filter_map(|op| match op {
+        Op::Rope { dims, theta, .. } => Some((*dims, theta.to_bits())),
+        _ => None,
+    });
+    let rotation: usize = rotation.collect::<std::collections::HashSet<_>>().iter().map(|r| opt.ctx * r.0 * 4).sum();
+    (values + rotation) as u64 + weights / 32
+}
+
 impl GpuModel {
+    /// Whether the weights and one conversation fit in VRAM together.
+    pub fn fits(gpu: &Gpu, plan: &Plan, weights: u64, opt: &Options) -> bool {
+        let free = gpu.free_vram().saturating_sub(RESERVE).min(opt.vram.unwrap_or(u64::MAX));
+        conversation_bytes(plan, opt) + weights + other_bytes(plan, weights, opt) <= free
+    }
+
     /// How many conversations of `opt.ctx` tokens can be cached at once on this GPU, up to `opt.seqs`. Weights come
     /// first, unless they don't fit in VRAM anyway.
     pub fn fitting_seqs(gpu: &Gpu, plan: &Plan, weights: u64, opt: &Options) -> Result<usize> {
-        let each = conversation_bytes(plan, opt.ctx, opt.kv8).max(1);
+        let each = conversation_bytes(plan, opt).max(1);
         let largest = plan.states.iter().map(|s| {
-            let (k, v) = state_bytes(plan, s.kind, opt.ctx, opt.kv8);
+            let (k, v) = state_bytes(plan, s.kind, opt);
             (s.copies * k.max(v)) as u64
         });
         let free = gpu.free_vram().saturating_sub(RESERVE).min(opt.vram.unwrap_or(u64::MAX));
-        // Everything else: values between layers, rotation tables, and some slack.
-        let batch = opt.batch.next_multiple_of(64);
-        let values: usize = plan.slot_widths.iter().map(|&w| batch * stride(w) * 4).sum();
-        let rotation = plan.ops.iter().filter_map(|op| match op {
-            Op::Rope { dims, theta, .. } => Some((*dims, theta.to_bits())),
-            _ => None,
-        });
-        let rotation: usize =
-            rotation.collect::<std::collections::HashSet<_>>().iter().map(|r| opt.ctx * r.0 * 4).sum();
-        let other = (values + rotation) as u64 + weights / 32;
+        let other = other_bytes(plan, weights, opt);
         let room = free.saturating_sub(weights + other);
         let fits = if room >= each { room / each } else { (free / 4 / each).max(1) };
         let bound = gpu.max_binding / largest.max().unwrap_or(1).max(1);
@@ -758,7 +790,7 @@ impl GpuModel {
             .states
             .iter()
             .map(|s| {
-                let (k, v) = state_bytes(&plan, s.kind, opt.ctx, opt.kv8);
+                let (k, v) = state_bytes(&plan, s.kind, &opt);
                 let n = s.copies * opt.seqs;
                 Ok((buf(n * k)?, buf(n * v)?))
             })
@@ -834,6 +866,8 @@ impl GpuModel {
             history,
             lengths: vec![0; opt.seqs],
             peaks: vec![0; opt.seqs],
+            tried: vec![0; opt.seqs],
+            current: vec![0; opt.seqs],
             upcoming: vec![],
             arrived: (arrived, 0),
             gpu: gpu.clone(),
@@ -1112,7 +1146,7 @@ impl GpuModel {
         ensure!(seq < self.opt.seqs && len <= self.opt.ctx, "sequence {seq} with {len} tokens is out of range");
         let mut out = vec![];
         for (s, (k, v)) in self.plan.states.iter().zip(&self.kv) {
-            let step = state_bytes(&self.plan, s.kind, self.opt.ctx, self.opt.kv8).0 as u64;
+            let step = state_bytes(&self.plan, s.kind, &self.opt).0 as u64;
             for pass in 0..loops.unwrap_or(s.copies).min(s.copies) {
                 let at = (pass * self.opt.seqs + seq) as u64 * step;
                 match s.kind {
@@ -1137,10 +1171,12 @@ impl GpuModel {
                         }
                     }
                     StateKind::Conv { width, reach } => {
-                        let used = conv_keep(&self.plan, reach, self.opt.ctx).min(len) * width * conv_bytes(&self.plan);
+                        let used = conv_keep(&self.plan, reach, &self.opt).min(len) * width * conv_bytes(&self.plan);
                         out.push((k.raw, at, used as u64));
                     }
-                    StateKind::Recurrent { .. } => out.push((k.raw, at, step)),
+                    StateKind::Recurrent { size } => {
+                        out.push((k.raw, at + (self.current[seq] * size * 4) as u64, (size * 4) as u64))
+                    }
                     StateKind::Index { dim, block } => {
                         out.push((k.raw, at, (len * dim * 4) as u64));
                         let at = at / block as u64;
@@ -1235,6 +1271,33 @@ impl GpuModel {
 
     /// The same, reusing the memory of earlier results: allocating them anew takes as long as a small step.
     pub fn forward_into(&mut self, tokens: &[Token], loops: Option<usize>, out: &mut Vec<Vec<f32>>) -> Result<()> {
+        self.process(tokens, loops, Try::No, out)
+    }
+
+    /// Processes tokens without moving on: the sequences stay where they are. With `more`, continues from the
+    /// previous guess instead. Needs `Options::guesses`.
+    pub fn guess(&mut self, tokens: &[Token], loops: Option<usize>, more: bool, out: &mut Vec<Vec<f32>>) -> Result<()> {
+        ensure!(self.opt.guesses, "this model was loaded without room for guesses");
+        self.process(tokens, loops, Try::Guess { more }, out)
+    }
+
+    /// Processes up to [`FEW`] tokens in all, of which the last of each sequence may turn out wrong. Call
+    /// [`GpuModel::settle`] for each sequence before anything else.
+    pub fn check(&mut self, tokens: &[Token], loops: Option<usize>, out: &mut Vec<Vec<f32>>) -> Result<()> {
+        ensure!(self.opt.guesses && tokens.len() <= FEW, "{} tokens can't be checked at once", tokens.len());
+        self.process(tokens, loops, Try::Check, out)
+    }
+
+    /// After [`GpuModel::check`]: keeps the first `len` tokens of a sequence, at least one of them new.
+    pub fn settle(&mut self, seq: usize, len: usize) -> Result<()> {
+        let old = self.lengths[seq];
+        ensure!(len > old && len <= self.tried[seq].min(old + FEW), "sequence {seq} can't go from {old} to {len}");
+        self.current[seq] = (self.current[seq] + len - old) % state_copies(&self.opt);
+        self.lengths[seq] = len;
+        Ok(())
+    }
+
+    fn process(&mut self, tokens: &[Token], loops: Option<usize>, how: Try, out: &mut Vec<Vec<f32>>) -> Result<()> {
         // Checked up front: the GPU would read or write out of bounds.
         for t in tokens {
             ensure!((t.id as usize) < self.plan.vocab, "token {} is outside the vocabulary", t.id);
@@ -1257,13 +1320,19 @@ impl GpuModel {
             if rest.len() > n {
                 self.expect(&rest[n..(n + self.opt.batch).min(rest.len())]);
             }
-            self.step(&rest[..n], loops, &mut out)?;
+            self.step(&rest[..n], loops, how, &mut out)?;
             rest = &rest[n..];
         }
         Ok(())
     }
 
-    fn step(&mut self, batch: &[Token], loops: Option<usize>, out: &mut std::slice::IterMut<Vec<f32>>) -> Result<()> {
+    fn step(
+        &mut self,
+        batch: &[Token],
+        loops: Option<usize>,
+        how: Try,
+        out: &mut std::slice::IterMut<Vec<f32>>,
+    ) -> Result<()> {
         let (gpu, opt) = (&self.gpu, &self.opt);
         // Each sequence's tokens are placed together. Output rows keep the caller's order.
         let mut outputs = 0;
@@ -1284,13 +1353,32 @@ impl GpuModel {
             let (seq, pos) = (g[0].0.seq as usize, g[0].0.pos as usize);
             if self.plan.consecutive() {
                 ensure!(g.iter().enumerate().all(|(i, r)| r.0.pos as usize == pos + i), "tokens must be consecutive");
-                let known = pos == 0 || (pos <= self.lengths[seq] && self.can_cut(seq, pos));
+                let known = match how {
+                    Try::No => pos == 0 || (pos <= self.lengths[seq] && self.can_cut(seq, pos)),
+                    Try::Guess { more: true } => pos == self.tried[seq],
+                    _ => pos == self.lengths[seq],
+                };
                 ensure!(known, "sequence {seq} is at {}, not {pos}", self.lengths[seq]);
             }
-            self.lengths[seq] = pos + g.len();
-            self.peaks[seq] = if pos == 0 { g.len() } else { self.peaks[seq].max(pos + g.len()) };
+            let copies = state_copies(opt);
+            let copy = |i: usize| ((self.current[seq] + i) % copies) as u32;
+            let last = g.len() - 1;
+            // Where each token's state goes: over the current one, or into the spare copies.
+            let (from, to): (u32, Box<dyn Fn(usize) -> u32>) = match how {
+                Try::No => (copy(0), Box::new(move |i| if i == last { copy(0) } else { NONE })),
+                Try::Guess { more } => (copy(more as usize), Box::new(move |i| if i == last { copy(1) } else { NONE })),
+                Try::Check => (copy(0), Box::new(move |i| copy(i + 1))),
+            };
+            let end = pos + g.len();
+            self.peaks[seq] = if pos == 0 { end } else { self.peaks[seq].max(end) };
+            self.tried[seq] = end;
+            if how == Try::No {
+                self.lengths[seq] = end;
+            }
             groups.push(first);
-            entries.extend(g.iter().map(|(t, row)| [t.id, t.seq, t.pos, *row, first, count, 0, 0]));
+            entries.extend(
+                g.iter().enumerate().map(|(i, (t, row))| [t.id, t.seq, t.pos, *row, first, count, from, to(i)]),
+            );
         }
         let plan_rewindable = self.plan.rewindable();
         // Runs of 16 consecutive tokens can use matrix attention. The start of each run, then every
@@ -1568,7 +1656,7 @@ impl GpuModel {
                         Op::Conv { x, kernel, dilation, state, .. } => {
                             let (cache, base) = ((kv[*state].0.raw, 0), (pass * opt.seqs) as u32);
                             let (k, wide) = (plan.tensors[kernel.0].cols, conv_bytes(plan) == 4);
-                            let keep = conv_keep(plan, (k - 1) * dilation, opt.ctx) as u32;
+                            let keep = conv_keep(plan, (k - 1) * dilation, opt) as u32;
                             let push = [w as u32, st, k as u32, *dilation as u32, keep, base];
                             let binds = [cache, whole(*kernel), tokens, slot(*x), y];
                             r.run(Shader::Conv, wide, &[], &binds, &push, per4, n)?;
@@ -1593,6 +1681,7 @@ impl GpuModel {
                                 spec.value_dim,
                                 pass * opt.seqs,
                                 list,
+                                state_copies(opt),
                             ];
                             let [q, k, v, beta, decay] = [q, k, v, beta, decay].map(|x| slot(*x));
                             let binds = [q, k, v, beta, decay, tokens, (kv[*state].0.raw, 0), y];

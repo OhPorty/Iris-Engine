@@ -122,6 +122,22 @@ default. An adapter may opt in to keeping only the last loop's KV while decoding
 cut the cache 4x and barely moved GSM8K, but cost 2 points on MATH-500. Sharing KV during prefill cost
 over 10 points on GSM8K [2], so Iris won't offer it.
 
+**Loop drafting.** A looped model guesses up to three tokens with its fewest loops, then checks them all in one step with the loops
+the request asked for. Every token that is kept was chosen from that full result, so drafting changes the speed and not the text. The
+guesses borrow the first pass's cache and state, so they need none of their own.
+
+- Recurrent state can't be rewound, so while tokens are checked the GPU saves a copy after each one, and the engine goes on from the
+  copy after the last right guess. That is up to four copies instead of one. If they would push weights out of VRAM, drafting is off.
+- The engine times steps and guesses as it runs and keeps count of how often guesses are right, separately for free text and formats.
+  It drafts only while that is clearly faster, with few requests writing at once.
+- `draft: false` in the config turns it off. `guessed_tokens` in each reply says how many guesses were right.
+
+With Dory 2.0 4B at 4 loops, RTX 2060, one request: reasoning went from 18.5 to 23.0 tokens/s, free text from 18.3 to 20.2, and JSON from
+23.9 to 24.3. One loop costs 24 ms, four cost 54, and checking four tokens costs 83, so even perfect guesses would give 1.4 times.
+
+The same check-and-settle step (`GpuModel::check`) can serve other sources of guesses. Multi-token prediction heads (MTP) and draft
+models aren't supported yet.
+
 ## Weight formats
 
 Every 32 weights share one 16-bit scale. In 8 bits the scale fits the largest weight. In 4 bits, with only 16 levels, the converter

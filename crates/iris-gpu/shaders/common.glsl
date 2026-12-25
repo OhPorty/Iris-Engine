@@ -21,7 +21,7 @@ struct Token {
     uint row; // row in the output, or NONE
     uint first; // where this sequence's tokens start in the batch
     uint count; // and how many there are
-    uint pad0, pad1;
+    uint from, to; // copies of recurrent state to start from (first token) and to save to, or NONE
 };
 const uint NONE = 0xFFFFFFFFu;
 
