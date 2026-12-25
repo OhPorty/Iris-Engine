@@ -1,0 +1,65 @@
+#version 460
+// For experts kept in system memory: gives those this step needs a place in the layer's VRAM cache,
+// replacing the ones unused for longest, and lists which must be copied in. If more are needed than fit,
+// the rest are read straight from system memory.
+#extension GL_GOOGLE_include_directive : require
+#include "moe.glsl"
+layout(local_size_x = 1) in;
+layout(push_constant) uniform P { uint experts, slots; uint x[4]; };
+layout(binding = 0) buffer Me { uint meta[]; };
+layout(binding = 1) buffer Ti { uint tiles[]; }; // in: expert; out: cache slot, or FAR | expert
+layout(binding = 2) buffer Ca { uint clock, hits, misses, pad, c[]; };
+layout(binding = 3) writeonly buffer Fe { uvec2 fetch[]; }; // (expert, slot)
+
+// c holds, all plus one so that zero means none: the slot of each expert, then the expert in each slot,
+// then when each slot was last used.
+#define SLOT(e) c[e]
+#define OWNER(s) c[experts + (s)]
+#define USED(s) c[experts + slots + (s)]
+
+void main() {
+    uint n = meta[2 * 4 + 1], last = NONE, now = ++clock, count = 0;
+    // Experts already here must not make room for the others.
+    for (uint t = 0; t < n; t++) {
+        uint e = tiles[t];
+        if (e == last) continue;
+        last = e;
+        if (SLOT(e) != 0) {
+            USED(SLOT(e) - 1) = now;
+            hits++;
+        } else {
+            misses++;
+        }
+    }
+    last = NONE;
+    uint place = 0;
+    for (uint t = 0; t < n; t++) {
+        uint e = tiles[t];
+        if (e != last) {
+            last = e;
+            if (SLOT(e) == 0) {
+                uint best = NONE, oldest = now;
+                for (uint s = 0; s < slots; s++) {
+                    if (USED(s) < oldest) {
+                        oldest = USED(s);
+                        best = s;
+                    }
+                }
+                if (best != NONE) {
+                    if (OWNER(best) != 0) SLOT(OWNER(best) - 1) = 0;
+                    OWNER(best) = e + 1;
+                    SLOT(e) = best + 1;
+                    USED(best) = now;
+                    fetch[count++] = uvec2(e, best);
+                }
+            }
+            place = SLOT(e) != 0 ? SLOT(e) - 1 : FAR | e;
+        }
+        tiles[t] = place;
+    }
+    for (uint i = 0; i < 4; i++) {
+        meta[(6 + i) * 4] = x[i];
+        meta[(6 + i) * 4 + 1] = count;
+        meta[(6 + i) * 4 + 2] = 1;
+    }
+}

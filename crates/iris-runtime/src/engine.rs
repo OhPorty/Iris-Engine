@@ -54,8 +54,12 @@ pub struct Config {
     pub hot_idle: f32,
     /// Further seconds before it leaves system memory.
     pub warm_idle: f32,
-    /// Keep a copy in system memory for fast reloading.
+    /// Keep a copy in system memory for fast reloading. Doesn't apply to models that are partly there anyway
+    /// because they don't fit in VRAM.
     pub keep_warm: bool,
+    /// Most VRAM a model may take, in megabytes. By default, what is free. Weights beyond it stay in system
+    /// memory, which suits mixture-of-experts models and slows others down a lot.
+    pub vram_mb: Option<f32>,
     /// Megabytes of system memory for recently used rows of each on-disk lookup table.
     pub table_cache_mb: usize,
     /// "auto", "fast" (8-bit layer inputs) or "precise" (16-bit; prompts are slower). Automatic means
@@ -76,6 +80,7 @@ impl Default for Config {
             hot_idle: 60.0,
             warm_idle: 600.0,
             keep_warm: true,
+            vram_mb: None,
             table_cache_mb: 64,
             precision: Precision::Auto,
         }
@@ -214,6 +219,8 @@ pub struct ModelStatus {
     pub name: String,
     pub state: State,
     pub bytes: u64,
+    /// Bytes of weights that didn't fit in VRAM and are read from system memory.
+    pub spilled: u64,
     pub leases: usize,
     pub running: usize,
     pub waiting: usize,
@@ -935,6 +942,7 @@ impl Worker {
                         ModelStatus {
                             state: m.map_or(State::Cold, Model::state),
                             bytes: fs::metadata(&info.path).map_or(0, |d| d.len()),
+                            spilled: m.and_then(|m| m.hot.as_ref()).map_or(0, |h| h.spilled()),
                             leases: m.map_or(0, |m| m.leases.len()),
                             running: m.map_or(0, |m| m.active.len()),
                             waiting: m.map_or(0, |m| m.queue.len()),
@@ -964,6 +972,17 @@ impl Worker {
         if there || m.loading.is_some_and(|(_, l)| l >= level) {
             return;
         }
+        if level == Level::Ready {
+            // Better to unload a model nobody is using than to leave part of this one outside VRAM.
+            let size = Store::open(&m.info.path).map_or(0, |s| s.size());
+            if self.gpu.free_vram() < size + size / 4 + (512 << 20) {
+                for (_, o) in self.models.iter_mut().filter(|(n, o)| *n != name && o.hot.is_some() && o.idle()) {
+                    o.hot = None;
+                    o.announce();
+                }
+            }
+        }
+        let m = self.models.get_mut(name).unwrap();
         self.next_load += 1;
         let id = self.next_load;
         m.loading = Some((id, level));
@@ -982,7 +1001,8 @@ impl Worker {
                 let mut fresh = Store::open(&info.path)?;
                 out.fingerprint = fresh.fingerprint().into();
                 if out.store.as_ref().is_none_or(|s| s.fingerprint() != fresh.fingerprint()) {
-                    if c.keep_warm || level == Level::Warm {
+                    let fits = fresh.size() < gpu.free_vram();
+                    if (c.keep_warm && fits) || level == Level::Warm {
                         fresh.warm()?;
                     }
                     out.store = Some(Arc::new(fresh));
@@ -1001,12 +1021,15 @@ impl Worker {
                     batch: c.batch,
                     precision,
                     table_cache: c.table_cache_mb << 20,
+                    vram: c.vram_mb.map(|m| (m.max(0.0) * 1048576.0) as u64),
                     ..Default::default()
                 };
                 let store = out.store.as_ref().unwrap();
                 Ok(Some(Box::new(GpuModel::load(&gpu, (*prepared.plan).clone(), store, opt)?)))
             })();
-            if !shared.config.keep_warm && level == Level::Ready {
+            // Weights already in system memory don't need a second copy there.
+            let spilled = matches!(&out.hot, Ok(Some(m)) if m.spilled() > 0);
+            if (spilled || !shared.config.keep_warm) && level == Level::Ready {
                 out.store = None;
             }
             drop(gpu);

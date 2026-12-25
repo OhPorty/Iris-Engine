@@ -253,6 +253,8 @@ fn check(name: &str, plan: &Plan, loops: Option<usize>) {
         for gpu in gpus() {
             let r: Report =
                 conformance(&gpu, plan, &store, loops).unwrap_or_else(|e| panic!("{} {format:?}: {e}", gpu.caps.name));
+            let can_spill = ["everything", "looped", "moe-100", "moe-24", "linear"].contains(&name);
+            assert!(r.spilled_bytes > 0 || !can_spill, "nothing was moved to system memory");
             println!("{name} {format:?} loops {loops:?} on {}: {r:?}", gpu.caps.name);
         }
     }

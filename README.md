@@ -5,12 +5,14 @@ cloud), so it never competes with your game for VRAM or frame time.
 
 - **Any Vulkan 1.3 GPU.** Fast paths for GPUs with matrix hardware, a fallback for the rest.
 - **Loads on demand.** A model loads when your game opens a feature and unloads when nobody needs it.
+- **Larger than VRAM.** Mixture-of-experts models keep their experts in system RAM and the busy ones in VRAM, at good speed.
+  Dense models can spill over too, but become much slower.
 - **Tables on disk.** Engram tables are read straight from the SSD and take no VRAM or RAM.
 - **Baked prompts.** Process a character's backstory once; every later request skips it, even after a restart.
 - **Structured output.** Replies held to a JSON Schema, a list of choices, a regex or a grammar, unless cut off by a limit.
 - **Many players at once.** Requests share each GPU step, with priorities, deadlines and cancellation.
 
-**Status: early.** Dense, mixture-of-experts, Engram and looped transformers work. It has only been tested on an NVIDIA RTX
+**Status: early.** Dense, mixture-of-experts, Engram, looped and linear-attention (hybrid) models work. It has only been tested on an NVIDIA RTX
 2060 and an Intel UHD 630, with random weights: no real model has been run yet, so output quality is unproven. See
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -46,8 +48,8 @@ Iris source: <path to this repository>
 Read these first, in the Iris repository:
 - ARCHITECTURE.md, the sections "Models" and "Correctness"
 - crates/iris-model/src/lib.rs and blocks.rs: every operation available
-- crates/iris-testkit/src/lib.rs: ExampleDecoder is a complete adapter to copy from; ExampleMoe and ExampleEngram show
-  experts and on-disk tables
+- crates/iris-testkit/src/lib.rs: ExampleDecoder is a complete adapter to copy from; ExampleMoe,
+  ExampleEngram and ExampleHybrid show experts, on-disk tables and linear attention
 - tools/make_reference.py: how a reference test is made without downloading weights
 
 Rules:
@@ -81,11 +83,11 @@ Steps:
        cargo run --release -- serve
 ````
 
-What an adapter can use today: rotary attention with shared key/value heads and optional query/key normalization, RMS norm,
-linear layers, biases, gated or plain feed-forward layers, mixture of experts, on-disk n-gram tables (Engram), causal
-depthwise convolutions, gating, common activations, scaling, tied embeddings, and looped blocks. Matrix input widths must be
-multiples of 32 and head sizes multiples of 8. Not available yet: linear attention, sliding windows, layer norm, and vision or
-audio input.
+What an adapter can use today: rotary attention (full or partial) with shared key/value heads, query/key normalization and
+gating; linear attention (gated DeltaNet); RMS norm, linear layers, biases, feed-forward layers, mixture of experts, on-disk n-gram
+tables (Engram), causal depthwise convolutions, gating, common activations, scaling, tied embeddings, and looped blocks. Matrix
+input widths must be multiples of 32 and head sizes multiples of 8. Not available yet: sliding windows, sparse attention, layer
+norm, and vision or audio input.
 
 ## Run a server
 
@@ -102,7 +104,8 @@ cargo run --release -- serve config.json
 ```
 
 Every setting is optional. `seqs` is how many requests run at once, and `seqs` × `ctx` sets how much VRAM conversations
-take. All settings are documented in [`Config`](crates/iris-runtime/src/engine.rs).
+take. `vram_mb` limits each model's VRAM; the rest of its weights stay in system RAM. `precision` can be `fast` or `precise`. All
+settings are documented in [`Config`](crates/iris-runtime/src/engine.rs).
 
 Iris won't listen beyond your own machine without a token. It doesn't encrypt traffic itself, so on the internet put it
 behind a TLS proxy. **Never ship the token inside your game:** players' machines should talk to your game server, and

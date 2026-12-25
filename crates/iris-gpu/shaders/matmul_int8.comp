@@ -16,9 +16,21 @@ layout(binding = 1) readonly buffer S { float16_t s[]; };
 layout(binding = 2) readonly buffer X { uint x[]; };
 layout(binding = 3) writeonly buffer Y { float y[]; };
 layout(binding = 4) readonly buffer XS { float16_t xs[]; };
+#ifdef SPILL
+// Experts that didn't fit in VRAM this time are read from system memory.
+layout(binding = 6) readonly buffer Hw { uint hw[]; };
+layout(binding = 7) readonly buffer Hs { float16_t hs[]; };
+#define FAR_AWAY (tiles[gl_WorkGroupID.y] >> 31 == 1)
+#define WEIGHT(i) (far ? hw[i] : w[i])
+#define SCALE(i) (far ? hs[i] : s[i])
+#else
+#define FAR_AWAY false
+#define WEIGHT(i) w[i]
+#define SCALE(i) s[i]
+#endif
 #ifdef MOE
 layout(binding = 5) readonly buffer Ti { uint tiles[]; }; // expert of each 16-slot tile
-#define FIRST_ROW (tiles[gl_WorkGroupID.y] * expert_rows)
+#define FIRST_ROW ((tiles[gl_WorkGroupID.y] & 0x7FFFFFFFu) * expert_rows)
 #else
 #define FIRST_ROW 0
 #endif
@@ -35,6 +47,7 @@ shared uint wt[128 * R];
 #endif
 
 void main() {
+    bool far = FAR_AWAY;
     uint id = gl_LocalInvocationIndex;
     uint out0 = gl_WorkGroupID.x * 16 * R, row0 = FIRST_ROW + out0, tok0 = gl_WorkGroupID.y * 16 * T;
     uint i = id / 2, j0 = (id % 2) * 8;
@@ -43,11 +56,11 @@ void main() {
     for (uint g = 0; g < K / 32; g++) {
         [[unroll]] for (uint r = 0; r < R; r++) {
             uint row = row0 + r * 16 + i;
-            float16_t v = s[GROUP(row, g)];
+            float16_t v = SCALE(GROUP(row, g));
             [[unroll]] for (uint j = 0; j < 8; j++) scale[r * 256 + i * 16 + j0 + j] = v;
 #if BITS == 4
             [[unroll]] for (uint c = 0; c < 2; c++) {
-                uint col = (id % 2) * 2 + c, v4 = w[GROUP(row, g) * 4 + col];
+                uint col = (id % 2) * 2 + c, v4 = WEIGHT(GROUP(row, g) * 4 + col);
                 wt[r * 128 + i * 8 + col * 2] = half4(v4, 0);
                 wt[r * 128 + i * 8 + col * 2 + 1] = half4(v4, 1);
             }
@@ -72,8 +85,15 @@ void main() {
             MA a[32 / KT];
             [[unroll]] for (uint d = 0; d < 32 / KT; d++)
 #if BITS == 8
+                {
+#ifdef SPILL
+                if (far) coopMatLoad(a[d], hw, GROUP(row0 + r * 16, g) * 8 + d * KT / 4, 8,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                else
+#endif
                 coopMatLoad(a[d], w, GROUP(row0 + r * 16, g) * 8 + d * KT / 4, 8,
                             gl_CooperativeMatrixLayoutRowMajor);
+            }
 #else
                 coopMatLoad(a[d], wt, r * 128 + d * KT / 4, 8, gl_CooperativeMatrixLayoutRowMajor);
 #endif

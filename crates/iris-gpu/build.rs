@@ -16,6 +16,8 @@ const SHADERS: &[&str] = &[
     "slice",
     "to_half",
     "delta_net",
+    "moe_cache",
+    "moe_fetch",
     "moe_route",
     "moe_group",
     "moe_assign",
@@ -36,8 +38,8 @@ fn main() {
     let out = env::var("OUT_DIR").unwrap();
     let compiler = Compiler::new().unwrap();
     let builds = WEIGHT_SHADERS.iter().flat_map(|n| [(n, "4", ""), (n, "8", "")]);
-    // The "x" builds pick their rows by expert.
-    let experts = EXPERT_SHADERS.iter().flat_map(|n| [(n, "4", "x"), (n, "8", "x")]);
+    // The "x" builds pick their rows by expert; the "y" ones can also read them from system memory.
+    let experts = EXPERT_SHADERS.iter().flat_map(|n| [(n, "4", "x"), (n, "8", "x"), (n, "4", "y"), (n, "8", "y")]);
     // The "w" builds keep their history in 32 bits.
     let conv = [(&"conv", "", ""), (&"conv", "", "w"), (&"conv_keep", "", ""), (&"conv_keep", "", "w")];
     for (name, bits, variant) in builds.chain(experts).chain(SHADERS.iter().map(|n| (n, "", ""))).chain(conv) {
@@ -51,6 +53,10 @@ fn main() {
         }
         match variant {
             "x" => o.add_macro_definition("MOE", None),
+            "y" => {
+                o.add_macro_definition("MOE", None);
+                o.add_macro_definition("SPILL", None);
+            }
             "w" => o.add_macro_definition("WIDE", None),
             _ => {}
         }

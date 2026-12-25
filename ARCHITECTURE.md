@@ -5,8 +5,8 @@ machine from the game (LAN in development, cloud in production), so it never com
 game for VRAM or frame time. The Unreal plugin will live in its own repository and talk to Iris
 over the network protocol described here.
 
-Status: dense, mixture-of-experts, Engram and looped models work end to end, from a network request to generated
-text. Linear attention and sliding windows are not built. No real model has been run yet. `spikes/vulkan-kernels` is the original kernel test.
+Status: dense, mixture-of-experts, Engram, looped and linear-attention models work end to end, from a network request to
+generated text, and may be larger than VRAM. Sliding windows are not built. No real model has been run yet. `spikes/vulkan-kernels` is the original kernel test.
 
 ## Decisions
 
@@ -56,7 +56,7 @@ fn build(cfg: &Config, b: &mut PlanBuilder) {
 }
 ```
 
-Blocks expand into about 15 simple operations (`Op`), which are all a backend has to implement. Values that are
+Blocks expand into about 17 simple operations (`Op`), which are all a backend has to implement. Values that are
 never needed at the same time share a buffer. The commands for each batch shape are recorded once and replayed, so
 a decode step costs the CPU almost nothing. A `CustomBlock` trait for layers the library doesn't have is planned.
 
@@ -70,13 +70,16 @@ its own, next to Iris, with a `main` that registers it and calls `iris_server::m
 
 ## Sequence state
 
-Iris treats everything a sequence carries as one `SequenceState`: attention KV, recurrent state
-from linear-attention layers, convolution history, and loop state. Each part is indexed by
-(layer, loop).
+What a sequence carries between steps comes in three kinds, each kept per loop pass:
 
-This matters because some hybrid models cannot be rewound. Qwen4-35B-A3B uses linear attention in
-30 of 40 layers, and that state can't be cut back to an earlier token. Prefix caching therefore
-stores whole snapshots at chosen points rather than slicing KV.
+- **Attention:** keys and values of every token, in 16 bits. Can be cut back to any earlier token.
+- **Convolution:** recent inputs. All positions are kept in models that can be cut back, otherwise only what the
+  convolution can still reach.
+- **Recurrent:** a fixed amount of numbers rewritten at every token, as in linear attention.
+
+A model with recurrent state can only continue from exactly where a sequence is. The engine therefore reuses a cached
+conversation or baked prompt only if the new prompt contains all of it. Continuing a conversation is as cheap as ever, but
+asking a different second question about the same cached text is not, unless the shared part was baked.
 
 ## Architecture features
 
@@ -85,8 +88,7 @@ stores whole snapshots at chosen points rather than slicing KV.
 **MoE.** Routing happens entirely on the GPU, with no round trip to the CPU. Each token's best experts are picked, the
 (token, expert) pairs are grouped by expert, and each group is padded to 16 so it fits the matrix kernels. The GPU then
 sizes its own dispatches, so only experts that were chosen do any work. Router scores are always computed without rounding,
-because a small error there can pick a different expert. All experts must fit in VRAM; keeping cold ones in system RAM is
-planned.
+because a small error there can pick a different expert.
 
 **Engram.** Tables stay on the SSD and are read row by row with direct I/O, so they use neither VRAM nor the OS cache.
 
@@ -99,10 +101,41 @@ planned.
 Published measurements explain why the layer matters: with 128 sessions on DeepSeek-V4.1, layer 14 had about 9.3 ms before
 it needed its rows, enough for an uncached 2-4 ms read, but layer 1 had only 0.3 ms [1].
 
+**Linear attention.** Gated DeltaNet, the kind used by several published hybrid models. Each head keeps a matrix whose
+columns never interact, so every column is one GPU thread that goes through a sequence's tokens in order. Decode speed hardly
+depends on the length of the conversation. Because errors carry over from token to token, the few numbers that control how
+much is forgotten are computed from unrounded inputs, and by default the whole model runs in precise mode.
+
 **Looping.** Loop count is a request setting and part of every cache key. KV is kept per loop by
 default. An adapter may opt in to keeping only the last loop's KV while decoding: with Ouro this
 cut the cache 4x and barely moved GSM8K, but cost 2 points on MATH-500. Sharing KV during prefill cost
 over 10 points on GSM8K [2], so Iris won't offer it.
+
+## Precision
+
+When several tokens are processed at once, matrix inputs are converted for the matrix hardware:
+
+- **Fast:** 8 bits, one scale per 32 values. Router scores and linear attention's inputs are exempt.
+- **Precise:** 16 bits, or 32 without matrix hardware. Prompts take about 28% longer on the RTX 2060; without matrix
+  hardware, far longer.
+- **Auto**, the default: precise for models with recurrent state, fast for the rest.
+
+A single token always uses full 32-bit inputs. Every rounding is done explicitly on the bits, because GPUs convert to 16 bits
+differently: the RTX 2060 truncates, which used to shrink values slightly.
+
+## Models larger than VRAM
+
+At load, weights are placed by what it costs to have them far away. The embedding table goes to system RAM first, since only a
+few rows are read. Then experts, evenly from every layer. Ordinary matrices go last.
+
+- **Experts** all live in system RAM, and each layer has a VRAM cache of the ones used most recently. The GPU manages it alone:
+  it finds what is missing, evicts, and copies over the bus, without waiting for the CPU. If one step needs more experts than
+  fit, the rest are read directly.
+- **Ordinary matrices** are read directly over the bus for a single token, which reaches the full 12.5 GB/s of PCIe 3 x16. For
+  several tokens they are copied to VRAM first, so they cross the bus only once.
+
+This suits MoE models. For dense ones it is a last resort: every token needs every weight, so each GB in system RAM adds about 80
+ms per token on this machine. Running those layers on the CPU instead would be faster and is not built.
 
 ## Loading and unloading
 
@@ -192,6 +225,18 @@ and larger prefill batches.
 **MoE:** `bench q8 moe`, 16 layers of 32 experts with 4 per token, 3.52 billion random weights: 139 tokens/s decode, 4,100
 tokens/s prefill, 779 tokens/s for 16 sequences.
 
+**MoE larger than VRAM:** `bench q4 large`, 128 experts per layer with 4 per token, 13.19 billion random weights, 7.42 GB. On the
+6 GB card with 7.25 GB in system RAM: 135 tokens/s decode, 1,780 prefill (1,165 the first time), 89% of needed experts found in
+VRAM. Random routing on repeated tokens is only a rough stand-in for real use.
+
+**Dense with limited VRAM** (`bench q8 vram=4000`): with 0.56 of 1.73 GB in system RAM, decode falls from 96 to 16 tokens/s and
+prefill from 2,360 to 1,675. With 0.98 GB, 10 and 1,370.
+
+**Hybrid:** `bench q8 hybrid`, 16 layers of which 12 use linear attention, 1.16 billion weights, in precise mode: 121 tokens/s decode
+near the start and 118 after 2,560 tokens, 2,620 prefill.
+
+**Precise mode** on the dense model: 1,860 tokens/s prefill instead of 2,390. Decoding one sequence is unchanged.
+
 **Engram:** `bench q8 engram`, the dense model plus an 8.7 GB table read by its third layer, 16 rows of 128 values per
 token, from a Samsung PM9C1a SSD:
 
@@ -219,15 +264,16 @@ token per character, so real models need several times fewer tokens for the same
 
 ## Correctness
 
-- The CPU backend matches Hugging Face `transformers` on a tiny random model to 3 parts in a million
-  (`tools/make_reference.py` builds the fixture; nothing is downloaded).
-- So do a tiny Qwen3-style MoE and Qwen4's n-gram memory layer, which cover experts and Engram the same way.
-- Both GPUs match the CPU within 0.5% of the typical logit with floating-point inputs, for every operation, 4 and 8
-  bits, looped and not. One-token-at-a-time and mixed-sequence batches are held to the same limit.
-- MoE with 8-bit inputs: a few tokens near a tie between experts can switch to another one. In the tiny random test model 5
-  of 40 did. Trained routers should have fewer near ties, but that is untested.
-- With 8-bit inputs (the default), the worst logit differs by 5-7% on these tiny random models. What that means for
-  real model quality is **not yet measured**. `Precision::Exact` avoids it but is much slower.
+- **Against published code:** the CPU backend matches Hugging Face `transformers` within 4 parts in 100,000 on four tiny random
+  models: a Llama-style decoder, a Qwen3-style MoE, Qwen4's n-gram memory layer, and a Qwen3.5-style hybrid.
+  `tools/make_reference.py` builds them; nothing is downloaded.
+- **Fast kernels:** one layer at a time, the GPU matches the CPU doing the same rounding to about one part in a million.
+- **Whole models:** both GPUs match the CPU for every operation, 4 and 8 bits, looped and not, one token at a time, with
+  sequences mixed in a batch, after saving and restoring state, and without matrix hardware. Moving weights to system RAM changes
+  nothing, down to the last digit.
+- **What rounding does to quality is not known yet.** On the tiny random models, 8-bit inputs change the worst logit by 3-9% for
+  dense and Engram, about half for the hybrid, and with MoE a few tokens near a tie go to another expert. Random models exaggerate
+  this. Only a real model can tell.
 
 ## GPU support
 
@@ -257,8 +303,8 @@ the fastest choice per GPU and driver.
 1. **Kernel test:** done, except for a run on real AMD hardware.
 2. **Dense path:** done, except for a check against a real model.
 3. **First usable server:** done.
-4. **MoE, Engram, looping:** done. Remaining: keeping cold experts in system RAM, early exit and last-loop caching.
-   **Linear attention** is next; hybrid models such as Qwen4 need it.
+4. **MoE, Engram, looping, linear attention, models larger than VRAM:** done. Remaining: sliding windows, early exit, last-loop
+   caching, and running spilled dense layers on the CPU.
 5. **Release:** cloud container, benchmarks, AMD testing.
 
 ## Sources

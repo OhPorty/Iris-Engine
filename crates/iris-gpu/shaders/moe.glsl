@@ -7,4 +7,5 @@ struct Pair {
     uint slot;
     uint pad;
 };
-const uint ARGS = 32; // indirect dispatch sizes come first: 4 values each, then counts per expert
+const uint FAR = 0x80000000u; // marks an expert outside VRAM
+const uint ARGS = 64; // indirect dispatch sizes come first: 4 values each, then counts per expert

@@ -106,6 +106,10 @@ pub struct Report {
     pub fallback: f32,
     /// Exact mode without matrix hardware.
     pub plain: f32,
+    /// Precise mode with weights in system memory.
+    pub spilled: f32,
+    /// How much was in system memory for that.
+    pub spilled_bytes: u64,
     /// Token-by-token decoding against processing the prompt at once.
     pub cached: f32,
     /// Three sequences mixed in one batch against each on its own.
@@ -162,6 +166,35 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
     let ran = !gpu.caps.int8_dot || fallback.profile().contains_key("MatmulDot");
     ensure!(ran && !matrix, "the fallback test did not use the fallback kernel");
 
+    // With as little VRAM as the model can run in, so that as much as possible stays in system memory.
+    let before = gpu.used_vram();
+    let whole = load(Precision::Precise)?;
+    let (all, weights) = (gpu.used_vram() - before, store.size());
+    drop(whole);
+    let mut spilled = 0f32;
+    let small = (0..=20).find_map(|i| {
+        let vram = Some((all + weights * i / 10).saturating_sub(weights));
+        Some((vram, GpuModel::load(gpu, plan.clone(), store, Options { vram, ..options }).ok()?))
+    });
+    // Tiny models may have nothing worth moving: copying it back would take more room than it frees.
+    let (vram, m) = small.context("the model doesn't load with limited VRAM")?;
+    let spilled_bytes = m.spilled();
+    drop(m);
+    for precision in [Precision::Precise, Precision::Fast] {
+        let want = if precision == Precision::Fast { want_fast } else { &want };
+        let mut m = GpuModel::load(gpu, plan.clone(), store, Options { vram, precision, ..options })?;
+        // Twice, because the second time experts are already cached.
+        for _ in 0..2 {
+            let d = worst(&mut m, want)?;
+            let limit = if precision == Precision::Fast { fast_limit } else { exact_limit };
+            ensure!(d < limit, "with weights in system memory, {precision:?} is off by {d}");
+            spilled = if precision == Precision::Precise { spilled.max(d) } else { spilled };
+        }
+        for t in &prompts[0] {
+            m.forward(&[*t], loops)?;
+        }
+    }
+
     let mut fresh = load(Precision::Precise)?;
     let mut one_by_one = vec![];
     for t in &prompts[0] {
@@ -194,7 +227,7 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
         restored = restored.max(difference(&want[0][40..], &moved.forward(&tail, loops)?));
     }
 
-    let r = Report { restored, exact: e, fast: f, fallback: b, plain, cached, batched };
+    let r = Report { restored, exact: e, fast: f, fallback: b, plain, spilled, spilled_bytes, cached, batched };
     let ok = [e, plain, cached, batched, restored].iter().all(|d| *d < exact_limit) && f.max(b) < fast_limit;
     ensure!(ok, "backends disagree (limits {exact_limit}, {fast_limit}): {r:?}");
     Ok(r)

@@ -10,9 +10,21 @@ layout(binding = 1) readonly buffer S { float16_t s[]; };
 layout(binding = 2) readonly buffer X { uvec4 x[]; };
 layout(binding = 3) writeonly buffer Y { float y[]; };
 layout(binding = 4) readonly buffer XS { float16_t xs[]; };
+#ifdef SPILL
+// Experts that didn't fit in VRAM this time are read from system memory.
+layout(binding = 6) readonly buffer Hw { uvec4 hw[]; };
+layout(binding = 7) readonly buffer Hs { float16_t hs[]; };
+#define FAR_AWAY (tiles[gl_WorkGroupID.y] >> 31 == 1)
+#define WEIGHT(i) (far ? hw[i] : w[i])
+#define SCALE(i) (far ? hs[i] : s[i])
+#else
+#define FAR_AWAY false
+#define WEIGHT(i) w[i]
+#define SCALE(i) s[i]
+#endif
 #ifdef MOE
 layout(binding = 5) readonly buffer Ti { uint tiles[]; }; // expert of each 16-slot tile
-#define FIRST_ROW (tiles[gl_WorkGroupID.y] * expert_rows)
+#define FIRST_ROW ((tiles[gl_WorkGroupID.y] & 0x7FFFFFFFu) * expert_rows)
 #else
 #define FIRST_ROW 0
 #endif
@@ -26,6 +38,7 @@ int dot16(uvec4 a, uvec4 b) {
 }
 
 void main() {
+    bool far = FAR_AWAY;
     uint id = gl_LocalInvocationIndex, i = id / 2 % 16, h = id % 2;
     uint out0 = gl_WorkGroupID.x * 16, row0 = FIRST_ROW + out0, tok0 = gl_WorkGroupID.y * 16;
     uint t = id % 16, r0 = (id / 16) * 4;
@@ -34,15 +47,15 @@ void main() {
         if (id < 32) {
             uint wi = GROUP(row0 + i, g);
 #if BITS == 8
-            wt[id] = w[wi * 2 + h];
+            wt[id] = WEIGHT(wi * 2 + h);
 #else
-            uvec4 v = w[wi];
+            uvec4 v = WEIGHT(wi);
             uvec2 p = h == 0 ? v.xy : v.zw;
             wt[id] = uvec4(half4(p.x, 0), half4(p.x, 1), half4(p.y, 0), half4(p.y, 1));
 #endif
             xt[id] = x[GROUP(tok0 + i, g) * 2 + h];
         } else if (id < 48) {
-            ws[id - 32] = float(s[GROUP(row0 + id - 32, g)]);
+            ws[id - 32] = float(SCALE(GROUP(row0 + id - 32, g)));
         } else {
             ts[id - 48] = float(xs[GROUP(tok0 + id - 48, g)]);
         }

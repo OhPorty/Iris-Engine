@@ -8,9 +8,21 @@ layout(binding = 0) readonly buffer W { uint w[]; };
 layout(binding = 1) readonly buffer S { float16_t s[]; };
 layout(binding = 2) readonly buffer X { vec4 x[]; };
 layout(binding = 3) writeonly buffer Y { float y[]; };
+#ifdef SPILL
+// Experts that didn't fit in VRAM this time are read from system memory.
+layout(binding = 6) readonly buffer Hw { uint hw[]; };
+layout(binding = 7) readonly buffer Hs { float16_t hs[]; };
+#define FAR_AWAY (tiles[gl_WorkGroupID.y] >> 31 == 1)
+#define WEIGHT(i) (far ? hw[i] : w[i])
+#define SCALE(i) (far ? hs[i] : s[i])
+#else
+#define FAR_AWAY false
+#define WEIGHT(i) w[i]
+#define SCALE(i) s[i]
+#endif
 #ifdef MOE
 layout(binding = 5) readonly buffer Ti { uint tiles[]; }; // expert of each 16-slot tile
-#define FIRST_ROW (tiles[gl_WorkGroupID.y] * expert_rows)
+#define FIRST_ROW ((tiles[gl_WorkGroupID.y] & 0x7FFFFFFFu) * expert_rows)
 #else
 #define FIRST_ROW 0
 #endif
@@ -18,16 +30,17 @@ layout(binding = 5) readonly buffer Ti { uint tiles[]; }; // expert of each 16-s
 shared vec4 tile[64]; // 16 rows x 4 vec4
 
 void main() {
+    bool far = FAR_AWAY;
     uint id = gl_LocalInvocationIndex;
     uint out0 = gl_WorkGroupID.x * 16, row0 = FIRST_ROW + out0, tok = gl_WorkGroupID.y * 16 + id % 16, r0 = (id / 16) * 4;
     vec4 acc = vec4(0);
     for (uint k = 0; k < K; k += 16) {
         uint r = id / 4, c = id % 4;
-        float sc = float(s[GROUP(row0 + r, k / 32)]);
+        float sc = float(SCALE(GROUP(row0 + r, k / 32)));
 #if BITS == 8
-        tile[id] = (vec4(unpack8(int(w[GROUP(row0 + r, k / 32) * 8 + k % 32 / 4 + c]))) * sc);
+        tile[id] = (vec4(unpack8(int(WEIGHT(GROUP(row0 + r, k / 32) * 8 + k % 32 / 4 + c)))) * sc);
 #else
-        uint v = w[GROUP(row0 + r, k / 32) * 4 + k % 32 / 8 + c / 2];
+        uint v = WEIGHT(GROUP(row0 + r, k / 32) * 4 + k % 32 / 8 + c / 2);
         tile[id] = (vec4(unpack8(int(half4(v, c % 2)))) * sc);
 #endif
         barrier();

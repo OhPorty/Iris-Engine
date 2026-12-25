@@ -108,7 +108,7 @@ Grammars use [llguidance's Lark syntax](https://github.com/guidance-ai/llguidanc
 | | |
 |---|---|
 | `POST /v1/generate` | Same fields. Returns the `done` fields plus `text` once finished. Hanging up cancels it |
-| `GET /v1/models` | Every model: `name`, `state`, `bytes`, `leases`, `running`, `waiting`, `prefixes`, `error` |
+| `GET /v1/models` | Every model: `name`, `state`, `bytes`, `spilled` (bytes in system memory for lack of VRAM), `leases`, `running`, `waiting`, `prefixes`, `error` |
 | `POST /v1/models/{model}/prewarm` | Starts loading. Body `{"level": "warm"}` stops at system memory |
 | `POST /v1/models/{model}/unload` | Frees it now. Its requests end with `unloaded` |
 | `POST /v1/models/{model}/prefixes` | Bakes a prompt: `{"name": "mira", "prompt": "..."}`, or `messages`. Returns when done |
@@ -126,3 +126,6 @@ without any setup, as long as you resend it unchanged.
 Bake the parts that are always the same. A baked prompt is saved to disk and survives restarts. It has to be baked again
 if the model file is replaced. With `messages`, bake the first messages and send them unchanged at the start of each
 request; there is no need to name the prefix.
+
+**Models with linear attention** can't go back to an earlier point. A conversation continues for free if you resend it unchanged
+and add to its end, but a prompt that shares only the beginning starts over. For those, bake the shared beginning.

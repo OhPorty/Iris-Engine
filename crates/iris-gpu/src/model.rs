@@ -1,12 +1,12 @@
 //! Loads a model into VRAM and runs batches of tokens through its plan.
-use crate::device::{BINDINGS, Buffer, Gpu};
+use crate::device::{BINDINGS, Buffer, Gpu, Place};
 use anyhow::{Result, ensure};
 use ash::vk;
 use iris_model::{Binary, Moe, Op, Plan, Score, Section, StateKind, Tensor, TensorKind, Token, Unary, Value};
 use iris_store::{Format, Store, TableReader};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 /// How layer inputs are represented when several tokens are processed at once.
@@ -35,6 +35,9 @@ pub struct Options {
     pub matrix_hardware: bool,
     /// Memory for recently used rows of each on-disk lookup table, in bytes.
     pub table_cache: usize,
+    /// Most VRAM this model may take, in bytes. By default, what is free. Weights beyond it stay in
+    /// system memory.
+    pub vram: Option<u64>,
 }
 
 impl Default for Options {
@@ -46,6 +49,7 @@ impl Default for Options {
             precision: Precision::Auto,
             matrix_hardware: true,
             table_cache: 64 << 20,
+            vram: None,
         }
     }
 }
@@ -89,8 +93,14 @@ enum Shader {
     ConvKeep,
     Slice,
     DeltaNet,
+    SpillInt8,
+    SpillHalf,
+    SpillDot,
+    SpillPlain,
     MoeRoute,
     MoeGroup,
+    MoeCache,
+    MoeFetch,
     MoeAssign,
     MoeGather,
     MoeScatter,
@@ -99,7 +109,7 @@ enum Shader {
 impl Shader {
     fn uses_matrices(self) -> bool {
         use Shader::*;
-        matches!(self, MatmulInt8 | MatmulHalf | MoeInt8 | MoeHalf | AttentionCoop)
+        matches!(self, MatmulInt8 | MatmulHalf | MoeInt8 | MoeHalf | SpillInt8 | SpillHalf | AttentionCoop)
     }
 
     /// Bindings this shader writes; it only reads the rest.
@@ -116,7 +126,10 @@ impl Shader {
             Shader::Attention | Shader::AttentionCoop => &[4],
             Shader::Quantize | Shader::MoeRoute => &[1, 2],
             Shader::MoeInt8 | Shader::MoeHalf | Shader::MoeDot | Shader::MoePlain => &[3],
+            Shader::SpillInt8 | Shader::SpillHalf | Shader::SpillDot | Shader::SpillPlain => &[3],
             Shader::MoeGroup => &[0, 1],
+            Shader::MoeCache => &[0, 1, 2, 3],
+            Shader::MoeFetch => &[2],
             Shader::MoeAssign => &[0, 1, 2],
             Shader::MoeGather | Shader::MoeScatter | Shader::GroupDot | Shader::Spread => &[2],
             Shader::Lookup | Shader::Slice | Shader::ToHalf => &[1],
@@ -166,7 +179,17 @@ impl Shader {
             (Shader::ConvKeep, true) => spv!("conv_keepw"),
             (Shader::Slice, _) => spv!("slice"),
             (Shader::DeltaNet, _) => spv!("delta_net"),
+            (Shader::SpillInt8, false) => spv!("matmul_int88y"),
+            (Shader::SpillInt8, true) => spv!("matmul_int84y"),
+            (Shader::SpillHalf, false) => spv!("matmul_half8y"),
+            (Shader::SpillHalf, true) => spv!("matmul_half4y"),
+            (Shader::SpillDot, false) => spv!("matmul_dot8y"),
+            (Shader::SpillDot, true) => spv!("matmul_dot4y"),
+            (Shader::SpillPlain, false) => spv!("matmul_plain8y"),
+            (Shader::SpillPlain, true) => spv!("matmul_plain4y"),
             (Shader::MoeRoute, _) => spv!("moe_route"),
+            (Shader::MoeCache, _) => spv!("moe_cache"),
+            (Shader::MoeFetch, _) => spv!("moe_fetch"),
             (Shader::MoeGroup, _) => spv!("moe_group"),
             (Shader::MoeAssign, _) => spv!("moe_assign"),
             (Shader::MoeGather, _) => spv!("moe_gather"),
@@ -180,7 +203,12 @@ type Bind = (vk::Buffer, u64);
 type PipelineKey = (Shader, bool, Vec<u32>);
 
 struct Weights {
+    /// All of the matrix, or for experts in system memory, the VRAM cache.
     buffer: Buffer,
+    /// `buffer` is in system memory.
+    spilled: bool,
+    /// Experts in system memory, and where their scales start.
+    experts: Option<(Buffer, u64)>,
     format: Format,
     scales: u64,
 }
@@ -196,6 +224,11 @@ pub struct GpuModel {
     ropes: HashMap<(usize, u32), Buffer>,
     quant: (Buffer, Buffer),
     moe: Option<MoeBuffers>,
+    /// What is in the VRAM cache of each mixture-of-experts layer, by its gate tensor.
+    expert_caches: HashMap<usize, Buffer>,
+    /// Spilled matrices are copied here in turn to process several tokens.
+    scratch: Vec<Buffer>,
+    spilled: u64,
     tables: Vec<Table>,
     /// Token ids by sequence, kept if the model has lookup tables.
     history: Vec<Vec<u32>>,
@@ -317,6 +350,8 @@ struct MoeBuffers {
     a: Buffer,
     b: Buffer,
     c: Buffer,
+    /// Experts to copy into VRAM.
+    fetch: Buffer,
 }
 
 /// Most slots a layer can need: every active expert may leave up to 15 empty.
@@ -327,7 +362,7 @@ fn moe_slots(batch: usize, m: &Moe) -> usize {
 
 /// Upper limit on how many dispatches an op records.
 fn dispatches(op: &Op) -> usize {
-    if matches!(op, Op::Moe { .. }) { 16 } else { 4 }
+    if matches!(op, Op::Moe { .. }) { 24 } else { 4 }
 }
 
 /// How several tokens at once are multiplied by a matrix, fastest first.
@@ -358,6 +393,77 @@ impl Multiply {
     fn rows(self) -> usize {
         if matches!(self, Multiply::Int8(_) | Multiply::Half) { 64 } else { 16 }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    Vram,
+    /// `slots` is how many of a stack's experts are also cached in VRAM.
+    Ram {
+        slots: usize,
+    },
+    Disk,
+}
+
+/// Whether a matrix is only used to look up tokens, which reads very little of it.
+fn only_embeds(plan: &Plan, tensor: usize) -> bool {
+    plan.ops.iter().all(|op| !matches!(op, Op::Linear { w, .. } if w.0 == tensor))
+        && plan.ops.iter().any(|op| matches!(op, Op::Embed { table, .. } if table.0 == tensor))
+}
+
+/// Decides which weights go to VRAM when `free` bytes are left for them. What costs least to have
+/// further away goes to system memory first: embeddings, then experts, then ordinary matrices.
+fn place_weights(plan: &Plan, store: &Store, free: u64) -> Result<Vec<Placement>> {
+    let sizes = plan.tensors.iter().map(|t| Ok(store.get(&t.name)?.bytes)).collect::<Result<Vec<_>>>()?;
+    let mut places: Vec<_> = plan
+        .tensors
+        .iter()
+        .map(|t| if t.kind == TensorKind::Table { Placement::Disk } else { Placement::Vram })
+        .collect();
+    let in_vram =
+        |p: &[Placement]| -> u64 { p.iter().zip(&sizes).filter(|x| *x.0 == Placement::Vram).map(|x| x.1).sum() };
+    if in_vram(&places) <= free {
+        return Ok(places);
+    }
+    for i in (0..places.len()).filter(|&i| only_embeds(plan, i)) {
+        places[i] = Placement::Ram { slots: 0 };
+    }
+    if in_vram(&places) <= free {
+        return Ok(places);
+    }
+    // Every layer gives up the same share of its experts, but keeps room for one token's.
+    let stacks: Vec<(usize, usize, usize)> = plan
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Moe { gate, up, down, spec, .. } => Some([gate, up, down].map(|t| (t.0, spec.experts, spec.top_k))),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let all: u64 = stacks.iter().map(|s| sizes[s.0]).sum();
+    let others = in_vram(&places) - all;
+    let share = free.saturating_sub(others) as f64 / all.max(1) as f64;
+    let mut cached = 0;
+    for &(i, experts, top_k) in &stacks {
+        let slots = ((experts as f64 * share) as usize).clamp(top_k, experts);
+        places[i] = Placement::Ram { slots };
+        cached += sizes[i] / experts as u64 * slots as u64;
+    }
+    // Then ordinary matrices, last layers first, along with the space needed to copy them back in.
+    let mut largest = 0;
+    for i in (0..places.len()).rev() {
+        if in_vram(&places) + cached + 2 * largest <= free {
+            return Ok(places);
+        }
+        if places[i] == Placement::Vram && plan.tensors[i].kind == TensorKind::Matrix {
+            places[i] = Placement::Ram { slots: 0 };
+            largest = largest.max(sizes[i]);
+        }
+    }
+    let need = in_vram(&places) + cached + 2 * largest;
+    ensure!(need <= free, "this model needs at least {} MiB of free VRAM; {} MiB is available", need >> 20, free >> 20);
+    Ok(places)
 }
 
 /// How many workgroups to run.
@@ -489,6 +595,15 @@ impl Recorder<'_> {
         Ok(())
     }
 
+    fn copy(&mut self, from: &Buffer, to: &Buffer, size: u64) {
+        if self.reads.contains(&to.raw) || self.writes.contains(&to.raw) || self.timer.is_some() {
+            self.barrier();
+        }
+        self.writes.push(to.raw);
+        let region = [vk::BufferCopy::default().size(size)];
+        unsafe { self.gpu.dev.cmd_copy_buffer(self.cmd, from.raw, to.raw, &region) };
+    }
+
     fn fill(&mut self, b: &Buffer, value: u32) {
         if self.reads.contains(&b.raw) || self.writes.contains(&b.raw) {
             self.barrier();
@@ -509,6 +624,7 @@ impl GpuModel {
         ensure!(opt.seqs > 0 && opt.ctx > 0 && opt.batch > 0, "seqs, ctx and batch must be at least 1");
         let batch = opt.batch.next_multiple_of(64);
         let opt = Options { batch, ..opt };
+        let before = gpu.used.load(Ordering::Relaxed);
         let dev = &gpu.dev;
         let buf = |size: usize| Buffer::new(gpu, size as u64, false);
 
@@ -577,6 +693,9 @@ impl GpuModel {
         };
         let history = if tables.is_empty() { vec![] } else { vec![vec![0; opt.ctx]; opt.seqs] };
         let mut m = GpuModel {
+            expert_caches: HashMap::new(),
+            scratch: vec![],
+            spilled: 0,
             tables,
             history,
             lengths: vec![0; opt.seqs],
@@ -592,7 +711,7 @@ impl GpuModel {
                 .map(|[pairs, experts, slots, width]| {
                     let values = || buf(slots * width * 4);
                     let (a, b, c) = (values()?, values()?, values()?);
-                    let (pairs, meta) = (buf(pairs * 16)?, buf((32 + experts) * 4)?);
+                    let (pairs, meta) = (buf(pairs * 16)?, buf((64 + experts) * 4)?);
                     anyhow::Ok(MoeBuffers {
                         pairs,
                         meta,
@@ -601,6 +720,7 @@ impl GpuModel {
                         a,
                         b,
                         c,
+                        fetch: buf(experts * 8)?,
                     })
                 })
                 .transpose()?,
@@ -616,7 +736,13 @@ impl GpuModel {
             opt,
             plan,
         };
-        m.load_weights(store)?;
+        // Room is left for the driver and for whatever else the machine draws.
+        let free = gpu.free_vram().saturating_sub(300 << 20);
+        let free = match m.opt.vram {
+            Some(limit) => free.min(limit.saturating_sub(gpu.used.load(Ordering::Relaxed) - before)),
+            None => free,
+        };
+        m.load_weights(store, free)?;
         m.make_rope_tables()?;
         m.prepare_kernels()?;
         Ok(m)
@@ -642,8 +768,7 @@ impl GpuModel {
         Ok(())
     }
 
-    fn load_weights(&mut self, store: &Store) -> Result<()> {
-        let mut staging = Buffer::new(&self.gpu, STAGING, true)?;
+    fn load_weights(&mut self, store: &Store, free: u64) -> Result<()> {
         for t in &self.plan.tensors {
             let e = store.get(&t.name)?;
             let shape = (e.rows, e.cols) == (t.rows, t.cols);
@@ -654,23 +779,86 @@ impl GpuModel {
                 TensorKind::Matrix => matches!(e.format, Format::Q8 | Format::Q4),
             };
             ensure!(fits, "{} has the wrong format", t.name);
-            if t.kind == TensorKind::Table {
-                // Stays on disk; this only keeps tensor numbers lined up.
-                self.weights.push(Weights { buffer: Buffer::new(&self.gpu, 0, false)?, format: e.format, scales: 0 });
-                continue;
+        }
+        let places = place_weights(&self.plan, store, free)?;
+        let mut staging = Buffer::new(&self.gpu, STAGING, true)?;
+        let mut largest = 0;
+        for (i, t) in self.plan.tensors.iter().enumerate() {
+            let e = store.get(&t.name)?;
+            let ints = e.format.int_bytes(e.rows, e.cols) as u64;
+            let mut w = Weights {
+                buffer: Buffer::new(&self.gpu, 0, false)?,
+                spilled: false,
+                experts: None,
+                format: e.format,
+                scales: ints,
+            };
+            match places[i] {
+                Placement::Disk => {} // read row by row; this only keeps tensor numbers lined up
+                Placement::Vram => {
+                    w.buffer = Buffer::new(&self.gpu, e.bytes, false)?;
+                    let mut at = 0;
+                    while at < e.bytes {
+                        let n = (e.bytes - at).min(STAGING);
+                        store.read_into(e, at, &mut staging.bytes_mut()[..n as usize])?;
+                        let region = [vk::BufferCopy { src_offset: 0, dst_offset: at, size: n }];
+                        self.submit(|dev, cmd| unsafe {
+                            dev.cmd_copy_buffer(cmd, staging.raw, w.buffer.raw, &region)
+                        })?;
+                        at += n;
+                    }
+                }
+                Placement::Ram { slots } => {
+                    let mut far = Buffer::place(&self.gpu, e.bytes, Place::Spill)?;
+                    store.read_into(e, 0, &mut far.bytes_mut()[..e.bytes as usize])?;
+                    self.spilled += e.bytes;
+                    if let Some((count, _)) = t.stack {
+                        let part = |all: u64| all / count as u64 * slots as u64;
+                        w.buffer = Buffer::new(&self.gpu, part(e.bytes), false)?;
+                        w.scales = part(ints);
+                        w.experts = Some((far, ints));
+                    } else {
+                        (w.buffer, w.spilled) = (far, true);
+                        if !only_embeds(&self.plan, i) {
+                            largest = largest.max(e.bytes);
+                        }
+                    }
+                }
             }
-            let buffer = Buffer::new(&self.gpu, e.bytes, false)?;
-            let mut at = 0;
-            while at < e.bytes {
-                let n = (e.bytes - at).min(STAGING);
-                store.read_into(e, at, &mut staging.bytes_mut()[..n as usize])?;
-                let region = [vk::BufferCopy { src_offset: 0, dst_offset: at, size: n }];
-                self.submit(|dev, cmd| unsafe { dev.cmd_copy_buffer(cmd, staging.raw, buffer.raw, &region) })?;
-                at += n;
+            self.weights.push(w);
+        }
+        if largest > 0 {
+            // Two, so that one can be filled while the other is in use.
+            self.scratch = vec![Buffer::new(&self.gpu, largest, false)?, Buffer::new(&self.gpu, largest, false)?];
+        }
+        for op in &self.plan.ops {
+            if let Op::Moe { gate, spec, .. } = op
+                && let Placement::Ram { slots } = places[gate.0]
+            {
+                let b = Buffer::new(&self.gpu, ((4 + spec.experts + 2 * slots) * 4) as u64, false)?;
+                self.submit(|dev, cmd| unsafe { dev.cmd_fill_buffer(cmd, b.raw, 0, vk::WHOLE_SIZE, 0) })?;
+                self.expert_caches.insert(gate.0, b);
             }
-            self.weights.push(Weights { buffer, format: e.format, scales: e.format.int_bytes(e.rows, e.cols) as u64 });
         }
         Ok(())
+    }
+
+    /// Bytes of weights kept in system memory because they didn't fit in VRAM.
+    pub fn spilled(&self) -> u64 {
+        self.spilled
+    }
+
+    /// How often an expert that was needed was already in VRAM, and how often it wasn't.
+    pub fn expert_stats(&self) -> Result<(u64, u64)> {
+        let out = Buffer::new(&self.gpu, 64, true)?;
+        let mut sum = (0, 0);
+        for b in self.expert_caches.values() {
+            let region = [vk::BufferCopy::default().size(16)];
+            self.submit(|dev, cmd| unsafe { dev.cmd_copy_buffer(cmd, b.raw, out.raw, &region) })?;
+            let v: &[u32] = bytemuck::cast_slice(&out.bytes()[..16]);
+            sum = (sum.0 + v[1] as u64, sum.1 + v[2] as u64);
+        }
+        Ok(sum)
     }
 
     fn make_rope_tables(&mut self) -> Result<()> {
@@ -1099,7 +1287,22 @@ impl GpuModel {
         descriptors: vk::DescriptorPool,
     ) -> Result<(Vec<Shader>, Vec<usize>)> {
         let (cmd, later) = (cmds[0], &cmds[1..]);
-        let GpuModel { gpu, plan, opt, weights, slots, kv, ropes, quant, moe, tables, pipelines, .. } = self;
+        let GpuModel {
+            gpu,
+            plan,
+            opt,
+            weights,
+            slots,
+            kv,
+            ropes,
+            quant,
+            moe,
+            tables,
+            pipelines,
+            expert_caches,
+            scratch,
+            ..
+        } = self;
         let dev = &gpu.dev;
         unsafe { dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())? };
         full_barrier(dev, cmd);
@@ -1135,6 +1338,7 @@ impl GpuModel {
         let mut n = shape.tokens;
         // Which slot the converted input currently mirrors, and whether in 16 bits instead of 8.
         let mut mirrored: Option<(usize, bool)> = None;
+        let mut next_scratch = 0;
         let may_round = match opt.precision {
             Precision::Auto => plan.rewindable(),
             p => p == Precision::Fast,
@@ -1215,9 +1419,20 @@ impl GpuModel {
                             let xst = stride(k) as u32;
                             let tiles = n.div_ceil(16);
                             let how = Multiply::choose(gpu, opt, may_round && !exact.contains(&op.out()));
+                            // For one token, reading over the bus as it goes is as fast as copying. For more, the
+                            // weights would cross it several times.
+                            let (wb, sb) = if weights[t.0].spilled && n > 1 {
+                                let from = &weights[t.0];
+                                let to = &scratch[next_scratch];
+                                next_scratch ^= 1;
+                                r.copy(&from.buffer, to, from.buffer.size);
+                                ((to.raw, 0), (to.raw, from.scales))
+                            } else {
+                                (whole(*t), scales(*t))
+                            };
                             let q = [(quant.0.raw, 0), (quant.1.raw, 0)];
                             if n == 1 {
-                                let binds = [whole(*t), scales(*t), slot(*x), y];
+                                let binds = [wb, sb, slot(*x), y];
                                 r.run(Shader::Matvec, q4, &[8, 16], &binds, &[k as u32], rows / 16, 1)?;
                                 continue;
                             }
@@ -1238,10 +1453,10 @@ impl GpuModel {
                             };
                             let across = if how.rows() == 64 { tiles.div_ceil(tt) } else { tiles };
                             if how == Multiply::Plain {
-                                let binds = [whole(*t), scales(*t), slot(*x), y];
+                                let binds = [wb, sb, slot(*x), y];
                                 r.run(shader, q4, &spec, &binds, &[k as u32, st, xst, 0], rows / 16, across)?;
                             } else {
-                                let binds = [whole(*t), scales(*t), q[0], y, q[1]];
+                                let binds = [wb, sb, q[0], y, q[1]];
                                 r.run(shader, q4, &spec, &binds, &[k as u32, st, 0], rows / how.rows(), across)?;
                             }
                         }
@@ -1299,6 +1514,43 @@ impl GpuModel {
                             let binds = [slot(*x), all(&m.source), all(&m.a)];
                             r.run_groups(Shader::MoeGather, false, &[], &binds, &[w as u32, st], size(0))?;
 
+                            // Experts kept in system memory: find or make room for the ones needed.
+                            let cache = expert_caches.get(&gate.0);
+                            if let Some(cache) = cache {
+                                let parts = |t: &Tensor| {
+                                    let (far, ints) = weights[t.0].experts.as_ref().unwrap();
+                                    let count = spec.experts as u64;
+                                    // Not the buffer's size, which is rounded up.
+                                    let bytes =
+                                        weights[t.0].format.total_bytes(plan.tensors[t.0].rows, plan.tensors[t.0].cols);
+                                    (far, *ints, [ints / count, (bytes as u64 - ints) / count])
+                                };
+                                let units = |b: u64| b.div_ceil(4096) as u32;
+                                let ([gi, gs], [di, ds]) = (parts(gate).2, parts(down).2);
+                                let own = weights[gate.0].scales / gi;
+                                let push =
+                                    [spec.experts as u32, own as u32, units(gi), units(gs), units(di), units(ds)];
+                                let binds = [all(&m.meta), all(&m.tiles), all(cache), all(&m.fetch)];
+                                r.run(Shader::MoeCache, false, &[], &binds, &push, 1, 1)?;
+                                for (t, args) in [(gate, 6), (up, 6), (down, 8)] {
+                                    let (far, ints, sizes) = parts(t);
+                                    let near = &weights[t.0];
+                                    let regions = [(0, 0), (ints, near.scales)];
+                                    for (k, (from, to)) in regions.into_iter().enumerate() {
+                                        let binds = [(far.raw, from), all(&m.fetch), (near.buffer.raw, to)];
+                                        let push = [(sizes[k] / 16) as u32];
+                                        r.run_groups(
+                                            Shader::MoeFetch,
+                                            false,
+                                            &[],
+                                            &binds,
+                                            &push,
+                                            size(args + k as u64),
+                                        )?;
+                                    }
+                                }
+                            }
+
                             let q = [all(&quant.0), all(&quant.1)];
                             // One projection of every slot by its own expert.
                             let project =
@@ -1311,7 +1563,17 @@ impl GpuModel {
                                         Multiply::Dot => (Shader::MoeDot, vec![], q[0]),
                                         Multiply::Plain => (Shader::MoePlain, vec![], all(x)),
                                     };
-                                    let binds = [whole(t), scales(t), input, all(y), q[1], all(&m.tiles)];
+                                    let mut binds = vec![whole(t), scales(t), input, all(y), q[1], all(&m.tiles)];
+                                    let mut kind = kind;
+                                    if let Some((far, scales)) = &weights[t.0].experts {
+                                        binds.extend([(far.raw, 0), (far.raw, *scales)]);
+                                        kind = match kind {
+                                            Shader::MoeInt8 => Shader::SpillInt8,
+                                            Shader::MoeHalf => Shader::SpillHalf,
+                                            Shader::MoeDot => Shader::SpillDot,
+                                            _ => Shader::SpillPlain,
+                                        };
+                                    }
                                     let push = if how != Multiply::Plain {
                                         vec![ks as u32, out, step]
                                     } else {

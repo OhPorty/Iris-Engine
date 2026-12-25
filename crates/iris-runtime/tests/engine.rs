@@ -351,3 +351,24 @@ fn stopping_is_safe_at_any_moment() {
         drop(e);
     }
 }
+
+#[test]
+fn models_too_large_for_vram_still_work() {
+    let (d, e) = with_model(|_| {});
+    let ask = || request("The old mine creaked at night.", 20, letters());
+    let (want, _) = run(&e, ask());
+    assert_eq!(e.status().unwrap()[0].spilled, 0);
+    drop(e);
+    // Finds the least VRAM it can run in, first roughly and then closely.
+    let attempt = |mb: f32| {
+        let e = start(&d, |c| c.vram_mb = Some(mb));
+        let (_r, rx) = send(&e, ask());
+        wait(&rx).ok().map(|(text, _)| (e, text))
+    };
+    let enough = (1..200).map(|i| i as f32 * 0.2).find(|&mb| attempt(mb).is_some()).expect("never fits");
+    assert!(enough > 0.2, "a limit too small to work must be refused");
+    let (e, text) = (0..=20).find_map(|i| attempt(enough - 0.2 + i as f32 * 0.01)).unwrap();
+    assert_eq!(text, want);
+    let m = &e.status().unwrap()[0];
+    assert!(m.spilled > 0 && m.spilled < m.bytes, "{} of {} bytes spilled", m.spilled, m.bytes);
+}

@@ -1,7 +1,10 @@
 //! Vulkan device, buffers and compute pipelines.
 use anyhow::{Context, Result, ensure};
 use ash::{khr, vk};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Storage buffers a shader can bind.
 pub const BINDINGS: usize = 8;
@@ -36,6 +39,11 @@ pub struct Gpu {
     max_binding: u64,
     /// Nanoseconds per timestamp tick.
     pub(crate) tick: f64,
+    /// VRAM allocated by Iris.
+    pub(crate) used: AtomicU64,
+    pd: vk::PhysicalDevice,
+    /// Whether the driver reports how much VRAM is free.
+    budget: bool,
 }
 
 fn caps(entry: &ash::Entry, inst: &ash::Instance, pd: vk::PhysicalDevice) -> Result<Caps> {
@@ -143,15 +151,25 @@ impl Gpu {
             let mut fc = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
             let f10 = vk::PhysicalDeviceFeatures::default().shader_int16(true);
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
-            let names = [khr::cooperative_matrix::NAME.as_ptr()];
+            let extensions = inst.enumerate_device_extension_properties(pd)?;
+            let budget = extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME));
+            let matrices = caps.int8_depth.is_some() || caps.fp16_matrix;
+            let mut names = vec![];
+            if budget {
+                names.push(ash::ext::memory_budget::NAME.as_ptr());
+            }
+            if matrices {
+                names.push(khr::cooperative_matrix::NAME.as_ptr());
+            }
             let mut ci = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_features(&f10)
                 .push_next(&mut f11)
                 .push_next(&mut f12)
                 .push_next(&mut f13);
-            if caps.int8_depth.is_some() || caps.fp16_matrix {
-                ci = ci.enabled_extension_names(&names).push_next(&mut fc);
+            ci = ci.enabled_extension_names(&names);
+            if matrices {
+                ci = ci.push_next(&mut fc);
             }
             let dev = inst.create_device(pd, &ci, None).with_context(|| format!("opening {}", caps.name))?;
             let binds: Vec<_> = (0..BINDINGS as u32)
@@ -177,10 +195,38 @@ impl Gpu {
                 set_layout,
                 layout,
                 memory: inst.get_physical_device_memory_properties(pd),
+                used: AtomicU64::new(0),
+                pd,
+                budget,
                 tick: inst.get_physical_device_properties(pd).limits.timestamp_period as f64,
                 max_binding: inst.get_physical_device_properties(pd).limits.max_storage_buffer_range as u64,
                 dev,
             }))
+        }
+    }
+
+    /// VRAM allocated by Iris, in bytes.
+    pub fn used_vram(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// VRAM that can still be allocated, in bytes. An estimate: other programs use the GPU too.
+    pub fn free_vram(&self) -> u64 {
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default();
+        if self.budget {
+            p = p.push_next(&mut budget);
+        }
+        let (_, inst) = Self::instance().expect("already created");
+        unsafe { inst.get_physical_device_memory_properties2(self.pd, &mut p) };
+        let m = p.memory_properties;
+        let kind =
+            m.memory_types_as_slice().iter().find(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+        let heap = kind.map_or(0, |t| t.heap_index as usize);
+        if self.budget {
+            budget.heap_budget[heap].saturating_sub(budget.heap_usage[heap])
+        } else {
+            m.memory_heaps[heap].size.saturating_sub(self.used.load(Ordering::Relaxed))
         }
     }
 
@@ -221,12 +267,24 @@ impl Drop for Gpu {
     }
 }
 
+/// Where a buffer lives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    Vram,
+    /// System memory for exchanging data with the CPU.
+    Host,
+    /// System memory for weights that don't fit in VRAM. The GPU reads it over the bus.
+    Spill,
+}
+
 /// A buffer with its own memory, freed on drop.
 pub(crate) struct Buffer {
     gpu: Arc<Gpu>,
     pub raw: vk::Buffer,
     memory: vk::DeviceMemory,
     pub size: u64,
+    /// Bytes counted in `Gpu::used`.
+    vram: u64,
     map: *mut u8,
 }
 
@@ -234,8 +292,12 @@ pub(crate) struct Buffer {
 unsafe impl Send for Buffer {}
 
 impl Buffer {
-    /// `host` buffers live in system memory and stay mapped; others live in VRAM.
     pub fn new(gpu: &Arc<Gpu>, size: u64, host: bool) -> Result<Buffer> {
+        Self::place(gpu, size, if host { Place::Host } else { Place::Vram })
+    }
+
+    /// Buffers in system memory stay mapped.
+    pub fn place(gpu: &Arc<Gpu>, size: u64, place: Place) -> Result<Buffer> {
         use vk::{BufferUsageFlags as U, MemoryPropertyFlags as F};
         let size = size.max(64).next_multiple_of(64);
         ensure!(size <= gpu.max_binding, "a {} MiB buffer is larger than this GPU allows", size >> 20);
@@ -243,30 +305,42 @@ impl Buffer {
             let usage = U::STORAGE_BUFFER | U::INDIRECT_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST;
             let raw = gpu.dev.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)?;
             // From here on, dropping `buf` cleans up whatever has been created.
-            let mut buf =
-                Buffer { gpu: gpu.clone(), raw, memory: vk::DeviceMemory::null(), size, map: std::ptr::null_mut() };
-            let need = gpu.dev.get_buffer_memory_requirements(raw);
-            let find = |want: F| {
-                gpu.memory
-                    .memory_types_as_slice()
-                    .iter()
-                    .enumerate()
-                    .position(|(i, t)| need.memory_type_bits >> i & 1 == 1 && t.property_flags.contains(want))
+            let mut buf = Buffer {
+                gpu: gpu.clone(),
+                raw,
+                memory: vk::DeviceMemory::null(),
+                size,
+                vram: 0,
+                map: std::ptr::null_mut(),
             };
-            let kind = if host {
+            let need = gpu.dev.get_buffer_memory_requirements(raw);
+            let find = |want: F, avoid: F| {
+                gpu.memory.memory_types_as_slice().iter().enumerate().position(|(i, t)| {
+                    need.memory_type_bits >> i & 1 == 1
+                        && t.property_flags.contains(want)
+                        && !t.property_flags.intersects(avoid)
+                })
+            };
+            let host = F::HOST_VISIBLE | F::HOST_COHERENT;
+            let kind = match place {
+                Place::Vram => find(F::DEVICE_LOCAL, F::empty()),
                 // Cached memory makes reading results back much faster.
-                find(F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED).or(find(F::HOST_VISIBLE | F::HOST_COHERENT))
-            } else {
-                find(F::DEVICE_LOCAL)
+                Place::Host => find(host | F::HOST_CACHED, F::empty()).or(find(host, F::empty())),
+                // The CPU never reads this, and some VRAM is also visible to it, which would defeat the point.
+                Place::Spill => find(host, F::DEVICE_LOCAL | F::HOST_CACHED).or(find(host, F::empty())),
             };
             let kind = kind.context("no suitable GPU memory")? as u32;
             let info = vk::MemoryAllocateInfo::default().allocation_size(need.size).memory_type_index(kind);
+            if place == Place::Vram {
+                gpu.used.fetch_add(need.size, Ordering::Relaxed);
+                buf.vram = need.size;
+            }
             buf.memory = gpu
                 .dev
                 .allocate_memory(&info, None)
                 .with_context(|| format!("out of memory allocating {} MiB", size >> 20))?;
             gpu.dev.bind_buffer_memory(raw, buf.memory, 0)?;
-            if host {
+            if place != Place::Vram {
                 buf.map = gpu.dev.map_memory(buf.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
             }
             Ok(buf)
@@ -289,6 +363,7 @@ impl Drop for Buffer {
         unsafe {
             self.gpu.dev.destroy_buffer(self.raw, None);
             self.gpu.dev.free_memory(self.memory, None);
+            self.gpu.used.fetch_sub(self.vram, Ordering::Relaxed);
         }
     }
 }

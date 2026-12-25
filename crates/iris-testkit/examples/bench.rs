@@ -2,6 +2,7 @@
 //! The model is a plain 32-layer decoder with about 1.65 billion parameters, or with `moe`, 16 layers
 //! of 32 experts, 4 per token, with about 3.6 billion. `hybrid`
 //! has 16 layers, three in four with linear attention; `engram` adds an 8.7 GB table on disk.
+//! `large` has 128 experts per layer, 13 billion parameters in all.
 use anyhow::Result;
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
 use iris_model::{DeltaNet, Moe, PlanBuilder, Score, Token, Unary, blocks};
@@ -23,7 +24,8 @@ fn main() -> Result<()> {
     let a = blocks::RotaryAttention { heads: 32, kv_heads: 8, head_dim: 64, theta: 1e6, ..Default::default() };
     let engram = flag("engram");
     let hybrid = flag("hybrid");
-    let moe = flag("moe");
+    let large = flag("large");
+    let moe = flag("moe") || large;
     for i in 0..if moe || hybrid { 16 } else { 32 } {
         if engram && i == 2 {
             // Sized like published models: 16 rows of 128 values per token, read by the third layer.
@@ -43,8 +45,14 @@ fn main() -> Result<()> {
         x = b.add(x, h);
         let h = b.rms_norm(x, &format!("{i}.n2"), 1e-5);
         let h = if moe {
-            let spec =
-                Moe { experts: 32, top_k: 4, hidden: 1024, f: Unary::Silu, score: Score::Softmax, normalize: true };
+            let spec = Moe {
+                experts: if large { 128 } else { 32 },
+                top_k: 4,
+                hidden: 1024,
+                f: Unary::Silu,
+                score: Score::Softmax,
+                normalize: true,
+            };
             blocks::moe(&mut b, h, &format!("{i}.moe"), spec)
         } else {
             blocks::gated_ffn(&mut b, h, &format!("{i}.ffn"), 5888, Unary::Silu)
@@ -79,7 +87,10 @@ fn main() -> Result<()> {
     println!("{}: {:.2}B parameters, {format:?}, {:.2} GB", gpu.caps.name, params as f64 / 1e9, size / 1e9);
     let store = Store::open(&path)?;
     let start = Instant::now();
+    // `vram=3000` limits it to that many megabytes.
+    let vram = std::env::args().find_map(|a| a.strip_prefix("vram=")?.parse::<u64>().ok()).map(|m| m << 20);
     let opt = Options {
+        vram,
         seqs: 16,
         ctx: 2816,
         batch: 256,
@@ -87,7 +98,7 @@ fn main() -> Result<()> {
         ..Default::default()
     };
     let mut m = GpuModel::load(&gpu, plan, &store, opt)?;
-    println!("load: {:.2} s", start.elapsed().as_secs_f32());
+    println!("load: {:.2} s, {:.2} GB in system memory", start.elapsed().as_secs_f32(), m.spilled() as f32 / 1e9);
 
     let prompt: Vec<_> = (0..2560).map(|p| Token { id: p * 7 % 65536, seq: 0, pos: p, logits: p == 2559 }).collect();
     for _ in 0..3 {
@@ -125,6 +136,10 @@ fn main() -> Result<()> {
                 println!("  {k:<12}{n:>6} runs {:>9.2} ms", s * 1e3);
             }
         }
+    }
+    let (hits, misses) = m.expert_stats()?;
+    if hits + misses > 0 {
+        println!("experts needed: {:.0}% already in VRAM", 100.0 * hits as f32 / (hits + misses) as f32);
     }
     for (hits, misses) in m.table_stats() {
         println!("table rows: {hits} from memory, {misses} from disk");
