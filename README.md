@@ -163,7 +163,8 @@ cargo run --release -- serve config.json
 }
 ```
 
-Every setting is optional. `seqs` is the most requests that run at once per model. `vram_mb` limits each model's VRAM; the rest of its weights stay in system RAM. `precision` can be `fast` or `precise`. `kv_bits` is 8
+Every setting is optional. `seqs` is the most requests that run at once per model. `vram_mb` limits each model's VRAM; the rest of its weights stay in system RAM. `vram_headroom_mb`, 500 by
+default, always stays free for the driver, the desktop and other programs. `precision` can be `fast` or `precise`. `kv_bits` is 8
 by default: requests in progress take half the memory of `16`, with nearly the same quality. All
 settings are documented in [`Config`](crates/iris-runtime/src/engine.rs).
 

@@ -68,8 +68,6 @@ impl Default for Options {
 /// Most logit rows returned by one step.
 const MAX_OUTPUTS: usize = 64;
 const STAGING: u64 = 64 << 20;
-/// VRAM left for the driver and for whatever else the machine draws.
-const RESERVE: u64 = 300 << 20;
 const NONE: u32 = u32::MAX;
 
 macro_rules! spv {
@@ -792,7 +790,7 @@ fn other_bytes(plan: &Plan, weights: u64, opt: &Options) -> u64 {
 impl GpuModel {
     /// Whether the weights and one conversation fit in VRAM together.
     pub fn fits(gpu: &Gpu, plan: &Plan, weights: u64, opt: &Options) -> bool {
-        let free = gpu.free_vram().saturating_sub(RESERVE).min(opt.vram.unwrap_or(u64::MAX));
+        let free = gpu.available_vram().min(opt.vram.unwrap_or(u64::MAX));
         conversation_bytes(plan, opt) + weights + other_bytes(plan, weights, opt) <= free
     }
 
@@ -804,7 +802,7 @@ impl GpuModel {
             let (k, v) = state_bytes(plan, s, opt);
             (s.copies * k.max(v)) as u64
         });
-        let free = gpu.free_vram().saturating_sub(RESERVE).min(opt.vram.unwrap_or(u64::MAX));
+        let free = gpu.available_vram().min(opt.vram.unwrap_or(u64::MAX));
         let other = other_bytes(plan, weights, opt);
         let room = free.saturating_sub(weights + other);
         let fits = if room >= each { room / each } else { (free / 4 / each).max(1) };
@@ -963,7 +961,7 @@ impl GpuModel {
             opt,
             plan,
         };
-        let free = gpu.free_vram().saturating_sub(RESERVE);
+        let free = gpu.available_vram();
         let free = match m.opt.vram {
             Some(limit) => free.min(limit.saturating_sub(gpu.used.load(Ordering::Relaxed) - before)),
             None => free,
@@ -1686,8 +1684,8 @@ impl GpuModel {
         let mut mirrored: Option<(usize, bool)> = None;
         let mut next_scratch = 0;
         let may_round = match opt.precision {
-            Precision::Auto => plan.rewindable(),
-            p => p == Precision::Fast,
+            Precision::Precise => false,
+            Precision::Auto | Precision::Fast => true,
         };
 
         // Operations with their pass. After the model itself comes the upkeep of its guessing head, if that is in use.

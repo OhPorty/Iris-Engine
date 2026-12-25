@@ -164,7 +164,9 @@ When several tokens are processed at once, matrix inputs are converted for the m
 - **Fast:** 8 bits, one scale per 32 values. Router scores and linear attention's inputs are exempt.
 - **Precise:** 16 bits, or 32 without matrix hardware. Prompts take about 28% longer on the RTX 2060; without matrix
   hardware, far longer.
-- **Auto**, the default: precise for models with recurrent state, fast for the rest.
+- **Auto**, the default: fast. It used to be precise for models with recurrent state, in case errors build up from token to token.
+  They don't: over 4,096 tokens perplexity was 19.90 in fast mode and 19.91 in precise mode with Qwen3.5-2B, 15.88 and 15.84 with
+  Dory 2.0, without a trend. What feeds the recurrent state itself is never rounded to 8 bits.
 
 A single token always uses full 32-bit inputs. Every rounding is done explicitly on the bits, because GPUs convert to 16 bits
 differently: the RTX 2060 truncates, which used to shrink values slightly.

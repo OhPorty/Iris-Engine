@@ -64,10 +64,12 @@ pub struct Config {
     /// Most VRAM a model may take, in megabytes. By default, what is free. Weights beyond it stay in system
     /// memory, which suits mixture-of-experts models and slows others down a lot.
     pub vram_mb: Option<f32>,
+    /// Megabytes of VRAM that are always left free for the driver, the desktop and other programs.
+    pub vram_headroom_mb: usize,
     /// Megabytes of system memory for recently used rows of each on-disk lookup table.
     pub table_cache_mb: usize,
-    /// "auto", "fast" (8-bit layer inputs) or "precise" (16-bit; prompts are slower). Automatic means
-    /// precise for models with linear attention and fast for the rest.
+    /// "fast" (8-bit layer inputs) or "precise" (16-bit; prompts are read more slowly). "auto" means fast, which has cost
+    /// next to nothing with every real model measured so far.
     pub precision: Precision,
     /// Write faster by guessing a few tokens and checking them all in one step: with a model's own extra layers for that
     /// (MTP), or with fewer loops for looped models. Results stay the same. Only used while it helps.
@@ -92,6 +94,7 @@ impl Default for Config {
             warm_idle: 600.0,
             keep_warm: true,
             vram_mb: None,
+            vram_headroom_mb: 500,
             table_cache_mb: 64,
             precision: Precision::Auto,
             draft: true,
@@ -445,6 +448,7 @@ impl Engine {
                 Ok(g) => g,
                 Err(e) => return drop(opened.send(Err(e))),
             };
+            gpu.set_headroom((worker_shared.config.vram_headroom_mb as u64) << 20);
             let _ = opened.send(Ok(gpu.caps.name.clone()));
             let (shared, tx) = (worker_shared, worker_tx);
             let (work, jobs) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
@@ -1068,7 +1072,7 @@ impl Worker {
                 + limits.map_or(0, |(p, l)| {
                     l.seqs as u64 * iris_gpu::conversation_bytes(&p, &self.shared.config.options(&p, l))
                 });
-            if self.gpu.free_vram() < size + size / 4 + (512 << 20) {
+            if self.gpu.available_vram() < size + size / 4 + (200 << 20) {
                 for (_, o) in self.models.iter_mut().filter(|(n, o)| *n != name && o.hot.is_some() && o.idle()) {
                     o.hot = None;
                     o.announce();
@@ -1095,7 +1099,7 @@ impl Worker {
                 let mut fresh = Store::open(&info.path)?;
                 out.fingerprint = fresh.fingerprint().into();
                 if out.store.as_ref().is_none_or(|s| s.fingerprint() != fresh.fingerprint()) {
-                    let fits = fresh.size() < gpu.free_vram();
+                    let fits = fresh.size() < gpu.available_vram();
                     if (c.keep_warm && fits) || level == Level::Warm {
                         fresh.warm()?;
                     }

@@ -44,6 +44,7 @@ pub struct Gpu {
     pd: vk::PhysicalDevice,
     /// Whether the driver reports how much VRAM is free.
     budget: bool,
+    headroom: AtomicU64,
 }
 
 fn caps(entry: &ash::Entry, inst: &ash::Instance, pd: vk::PhysicalDevice) -> Result<Caps> {
@@ -201,6 +202,7 @@ impl Gpu {
                 used: AtomicU64::new(0),
                 pd,
                 budget,
+                headroom: AtomicU64::new(500 << 20),
                 tick: inst.get_physical_device_properties(pd).limits.timestamp_period as f64,
                 max_binding: inst.get_physical_device_properties(pd).limits.max_storage_buffer_range as u64,
                 dev,
@@ -211,6 +213,16 @@ impl Gpu {
     /// VRAM allocated by Iris, in bytes.
     pub fn used_vram(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// VRAM Iris may still take: what is free, less what it leaves to the driver, the desktop and other programs.
+    pub fn available_vram(&self) -> u64 {
+        self.free_vram().saturating_sub(self.headroom.load(Ordering::Relaxed))
+    }
+
+    /// Changes how much VRAM is always left free, in bytes. 500 MB by default.
+    pub fn set_headroom(&self, bytes: u64) {
+        self.headroom.store(bytes, Ordering::Relaxed);
     }
 
     /// VRAM that can still be allocated, in bytes. An estimate: other programs use the GPU too.
@@ -303,6 +315,16 @@ impl Buffer {
     pub fn place(gpu: &Arc<Gpu>, size: u64, place: Place) -> Result<Buffer> {
         use vk::{BufferUsageFlags as U, MemoryPropertyFlags as F};
         let size = size.max(64).next_multiple_of(64);
+        // Checked for every buffer: a GPU without any free memory can take the whole machine down with it.
+        if place == Place::Vram {
+            let left = gpu.available_vram();
+            ensure!(
+                size <= left,
+                "not enough GPU memory: {} MiB needed, {} MiB available",
+                size.div_ceil(1 << 20),
+                left >> 20
+            );
+        }
         ensure!(size <= gpu.max_binding, "a {} MiB buffer is larger than this GPU allows", size >> 20);
         unsafe {
             let usage = U::STORAGE_BUFFER | U::INDIRECT_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST;
