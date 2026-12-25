@@ -174,7 +174,8 @@ free slot and whose prompt goes first. Deadlines and cancellation take effect be
 Every slot remembers its tokens. A new request takes the longest matching start it can find: a finished conversation's slot,
 a copy from one still running, or a **baked prompt** from disk. Baked prompts are tied to the exact model file and loop count.
 
-**Constrained decoding** uses `llguidance`. Tokens the format dictates are added without sampling and processed together with
+**Constrained decoding** uses `llguidance`. JSON is held to the spacing models are used to, a space after each comma and colon: without
+those spaces, 16 of 72 results from Qwen2.5-1.5B contained stray symbols, and with them none. Tokens the format dictates are added without sampling and processed together with
 the next step.
 
 Two NVIDIA driver problems shape the threading. It can deadlock when a thread that used the GPU exits while another opens or

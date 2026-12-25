@@ -194,3 +194,38 @@ async fn shuts_down_with_clients_connected() {
     s.stop.take().unwrap().send(()).unwrap();
     timeout(Duration::from_secs(10), &mut s.task).await.expect("shutdown hung").unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trials_run_and_find_broken_rules() {
+    let dir = TempDir::new().unwrap();
+    for (name, seed) in [("a", 7), ("b", 8)] {
+        tiny_model(&dir.0.join(format!("{name}.iris")), seed).unwrap();
+    }
+    let trial = json!({
+        "instructions": ["Pick a number.", "Any will do."],
+        "format": { "json_schema": {
+            "type": "object", "additionalProperties": false, "required": ["n", "size"],
+            "properties": { "n": { "type": "integer", "minimum": 10, "maximum": 99 }, "size": { "enum": ["big", "small"] } },
+        } },
+        "settings": { "max_tokens": 60 },
+        "runs": 2,
+        "checks": [{ "field": "n", "min": 10 }],
+        "cases": [{ "input": "Now." }, { "input": "Again.", "checks": [{ "field": "n", "max": 5 }] }],
+    });
+    let config = Config { models: dir.0.clone(), cache: dir.0.join("cache"), ctx: 1024, ..Default::default() };
+    let registry = Registry::new().with(EXAMPLE_ARCHITECTURE, ExampleDecoder);
+    let report = tokio::task::spawn_blocking(move || {
+        let engine = iris_runtime::Engine::start(None, registry, config).unwrap();
+        iris_server::run_trial(&engine, &iris_server::Trial::read(&trial.to_string()).unwrap()).unwrap()
+    });
+    let report = report.await.unwrap();
+    assert!(report["instructions"].as_str().unwrap().contains("Any will do.\n\nAnswer with JSON"));
+    let results = report["results"].as_array().unwrap();
+    assert_eq!(results.len(), 8, "2 models, 2 cases, 2 runs");
+    for r in results {
+        // The format can't be broken, so only the impossible rule of the second case is.
+        let broken = r["problems"].as_array().unwrap();
+        assert_eq!(broken.len(), (r["case"] == 2) as usize, "{r}");
+        assert!(broken.iter().all(|p| p.as_str().unwrap().ends_with("above 5")), "{r}");
+    }
+}

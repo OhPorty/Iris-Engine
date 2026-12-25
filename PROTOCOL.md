@@ -99,7 +99,8 @@ if it has to.
 {"format": {"grammar": "start: \"yes\" | \"no\""}}
 ```
 
-JSON is written without spaces to save time. Add `"additionalProperties": false` to objects, and `maxLength` to strings
+JSON comes on one line. The format only limits what the model can write; the model doesn't see it. **Describe the format in your
+instructions too**, for example by including the schema, or results will fit it less sensibly. Add `"additionalProperties": false` to objects, and `maxLength` to strings
 that must stay short. A format controls the shape of a reply, not its sense: check prices and names in your game code.
 Grammars use [llguidance's Lark syntax](https://github.com/guidance-ai/llguidance/blob/main/docs/syntax.md).
 

@@ -136,10 +136,11 @@ impl Text {
         let grammar = match format {
             Format::JsonSchema(s) => {
                 let mut s = s.clone();
-                // Compact unless the schema says otherwise: whitespace costs time and nobody reads it.
+                // One line with a space after commas and colons, unless the schema says otherwise. Models are used
+                // to this. Leaving the spaces out makes them start texts with stray symbols.
                 if let Some(o) = s.as_object_mut() {
                     o.entry("x-guidance").or_insert_with(|| {
-                        serde_json::json!({ "whitespace_flexible": false, "item_separator": ",", "key_separator": ":" })
+                        serde_json::json!({ "whitespace_flexible": false, "item_separator": ", ", "key_separator": ": " })
                     });
                 }
                 TopLevelGrammar::from_json_schema(s)

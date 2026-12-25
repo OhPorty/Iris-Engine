@@ -9,7 +9,10 @@
 //!
 //! See PROTOCOL.md for the messages.
 mod http;
+mod trial;
 mod ws;
+
+pub use trial::{Trial, run as run_trial};
 
 use anyhow::{Context, Result, bail, ensure};
 use iris_gpu::Gpu;
@@ -42,7 +45,10 @@ pub(crate) struct App {
 const USAGE: &str = "\
 usage:
   serve [config.json]                    start the server
-  convert <model folder> <out.iris> [--q4]  convert a Hugging Face model (8-bit unless --q4)
+  convert <model folder> <out.iris> [--q4]
+                                         convert a Hugging Face model (8-bit unless --q4)
+  try <trial.json> [config.json] [--save <results.json>]
+                                         test a game feature on your models; see TRYING.md
   gpus                                   list usable GPUs
 
 IRIS_TOKEN sets the access token. It is required to listen on anything but this machine.";
@@ -56,6 +62,7 @@ pub fn main(registry: Registry) -> ! {
         ["serve", path] => load_config(path).and_then(|c| start(registry, c)),
         ["convert", src, dst] => convert(&registry, src, dst, iris_store_format(false)),
         ["convert", src, dst, "--q4"] => convert(&registry, src, dst, iris_store_format(true)),
+        ["try", ref rest @ ..] => trial::command(registry, rest),
         ["gpus"] => Gpu::list().map(|l| l.iter().enumerate().for_each(|(i, c)| println!("{i}: {}", c.name))),
         _ => {
             eprintln!("{USAGE}");

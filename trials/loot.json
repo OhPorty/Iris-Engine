@@ -1,0 +1,35 @@
+{
+  "instructions": [
+    "You design one item found in a fantasy game. The input says where it was found and how rare it is.",
+    "Give it a name, a material that suits the place, a one-sentence description, and one to three traits.",
+    "Common items are plain and cost at most 200. Legendary items have a history and cost at least 1000.",
+    "sell_price must always be lower than buy_price."
+  ],
+  "format": {
+    "json_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "material", "description", "traits", "buy_price", "sell_price"],
+      "properties": {
+        "name": { "type": "string", "maxLength": 40 },
+        "material": { "type": "string", "maxLength": 20 },
+        "description": { "type": "string", "maxLength": 160 },
+        "traits": { "type": "array", "minItems": 1, "maxItems": 3, "items": { "type": "string", "maxLength": 30 } },
+        "buy_price": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "sell_price": { "type": "integer", "minimum": 1, "maximum": 10000 }
+      }
+    }
+  },
+  "settings": { "temperature": 0.9, "max_tokens": 250 },
+  "runs": 3,
+  "checks": [
+    { "field": "sell_price", "max": "buy_price" },
+    { "field": "name", "min_length": 3 },
+    { "field": "traits.*", "min_length": 3 }
+  ],
+  "cases": [
+    { "input": "Found in: a flooded crypt. Rarity: common.", "checks": [{ "field": "buy_price", "max": 200 }] },
+    { "input": "Found in: a dragon's hoard. Rarity: legendary.", "checks": [{ "field": "buy_price", "min": 1000 }] },
+    { "input": "Found in: a baker's cellar. Rarity: uncommon." }
+  ]
+}

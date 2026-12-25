@@ -38,6 +38,15 @@ curl localhost:7878/v1/generate -H 'Content-Type: application/json' -d '{
 
 [PROTOCOL.md](PROTOCOL.md) describes everything a client can do.
 
+## Test a feature before building it
+
+`try` runs sample requests for something your game needs, checks the results against your rules, and compares models. You
+write one JSON file and no game code. [TRYING.md](TRYING.md) explains it, and `trials/` has two examples.
+
+```sh
+cargo run --release -- try trials/loot.json config.json
+```
+
 ## Add a model
 
 **Iris ships with no model support.** You add the architecture you want with a small Rust adapter, usually under 100
