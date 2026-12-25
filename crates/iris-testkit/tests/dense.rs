@@ -255,10 +255,11 @@ fn fast_kernels_are_exact() {
                 random_weights(&plan, &file.0, format, 5).unwrap();
                 let store = Store::open(&file.0).unwrap();
                 for gpu in gpus().into_iter().filter(|g| g.caps.int8_depth.is_some() || g.caps.int8_dot) {
-                    for len in [2, 16, 17, 33, 64] {
+                    // Up to 4 tokens, matrices take inputs as they are; experts always round.
+                    for len in if experts > 0 { [5, 16, 17, 33, 64] } else { [2, 4, 16, 33, 64] } {
                         let batch = iris_testkit::prompt(&mut iris_testkit::Rng(77), 200, 0, len);
                         let mut cpu = CpuModel::load(plan.clone(), &store, 1, 64).unwrap();
-                        cpu.round = Round::Fast;
+                        cpu.round = if len > 4 { Round::Fast } else { Round::None };
                         let want = cpu.forward(&batch, None).unwrap();
                         for matrix_hardware in [true, false] {
                             let o = Options { ctx: 64, batch: 64, matrix_hardware, ..Default::default() };

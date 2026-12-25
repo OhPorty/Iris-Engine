@@ -227,15 +227,27 @@ billion random weights. RTX 2060, times include everything from tokens in to log
 | | 8-bit | 4-bit |
 |---|---|---|
 | Load, file already in the OS cache | 0.5 s | 0.3 s |
-| Prefill, 2,560 tokens | 2,350 tokens/s | 2,440 tokens/s |
-| Decode, 1 sequence, near the start | 95 tokens/s | 121 tokens/s |
-| Decode, 1 sequence, after 2,560 tokens | 78 tokens/s | 97 tokens/s |
-| Decode, 16 sequences, total | 626 tokens/s | 660 tokens/s |
+| Prefill, 2,560 tokens | 2,825 tokens/s | 3,000 tokens/s |
+| Decode, 1 sequence, near the start | 94 tokens/s | 121 tokens/s |
+| Decode, 1 sequence, after 2,560 tokens | 84 tokens/s | 105 tokens/s |
+| Decode, 4 sequences, total | 234 tokens/s | 255 tokens/s |
+| Decode, 16 sequences, total | 644 tokens/s | 717 tokens/s |
 | Unload | 0.1 s | 0.1 s |
 
 LFM3-1.7B Q8_0 on Apollo ran at 114 decode and 5,050 prefill on this GPU. It is a different architecture, so this is
 a guide, not a benchmark. Next speed work: fewer waits between small kernels in decode, which matter most at 4 bits,
-and larger prefill batches.
+and the matrix kernels between 5 and 64 tokens, which don't keep the GPU busy.
+
+**Long contexts:** at 16,000 tokens (`bench q8 long`) prefill went from 930 to 1,605 tokens/s and decode from 42 to 58. Three
+changes made the difference, measured with LFM3-1.7B at 26,000 tokens:
+
+- **Keys and values are stored in 16x16 tiles,** the shape matrix hardware loads. That alone nearly halved attention's time.
+- **Pairs of heads that share keys** run in one workgroup and read them once. Four at a time was slower, because fewer
+  workgroups leave parts of the GPU idle.
+- **One token's attention over a long history is split** into parts that run side by side and are joined afterwards.
+
+**A few tokens at once,** as when a few requests are writing: up to 4 tokens stream the weights once for all of them, so 2 tokens cost
+12 ms instead of 22 (LFM3-1.7B). Results are copied into memory that is reused, which saved 18 ms of 49 at 32 tokens.
 
 **MoE:** `bench q8 moe`, 16 layers of 32 experts with 4 per token, 3.52 billion random weights: 139 tokens/s decode, 4,100
 tokens/s prefill, 779 tokens/s for 16 sequences.

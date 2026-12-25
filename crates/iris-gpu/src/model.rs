@@ -322,6 +322,9 @@ fn cache_len(ctx: usize) -> usize {
 /// take more memory than attention does.
 const REWIND: usize = 4096;
 
+/// Up to this many tokens, weights are streamed once for all of them instead of being multiplied in large tiles.
+const FEW: usize = 4;
+
 /// History from which single tokens' attention is worth splitting, and how many workgroups to split it into.
 const LONG: usize = 1024;
 const SPLIT_GROUPS: usize = 128;
@@ -1195,13 +1198,21 @@ impl GpuModel {
     /// them, in order. Within a sequence, tokens must be in position order. `loops` sets the number
     /// of passes for looped models.
     pub fn forward(&mut self, tokens: &[Token], loops: Option<usize>) -> Result<Vec<Vec<f32>>> {
+        let mut out = vec![];
+        self.forward_into(tokens, loops, &mut out)?;
+        Ok(out)
+    }
+
+    /// The same, reusing the memory of earlier results: allocating them anew takes as long as a small step.
+    pub fn forward_into(&mut self, tokens: &[Token], loops: Option<usize>, out: &mut Vec<Vec<f32>>) -> Result<()> {
         // Checked up front: the GPU would read or write out of bounds.
         for t in tokens {
             ensure!((t.id as usize) < self.plan.vocab, "token {} is outside the vocabulary", t.id);
             ensure!((t.seq as usize) < self.opt.seqs, "sequence {} is outside the {} available", t.seq, self.opt.seqs);
             ensure!((t.pos as usize) < self.opt.ctx, "position {} is past the context of {}", t.pos, self.opt.ctx);
         }
-        let mut out = vec![];
+        out.resize_with(tokens.iter().filter(|t| t.logits).count(), Vec::new);
+        let mut out = out.iter_mut();
         let mut rest = tokens;
         while !rest.is_empty() {
             let mut outputs = 0;
@@ -1219,10 +1230,10 @@ impl GpuModel {
             self.step(&rest[..n], loops, &mut out)?;
             rest = &rest[n..];
         }
-        Ok(out)
+        Ok(())
     }
 
-    fn step(&mut self, batch: &[Token], loops: Option<usize>, out: &mut Vec<Vec<f32>>) -> Result<()> {
+    fn step(&mut self, batch: &[Token], loops: Option<usize>, out: &mut std::slice::IterMut<Vec<f32>>) -> Result<()> {
         let (gpu, opt) = (&self.gpu, &self.opt);
         // Each sequence's tokens are placed together. Output rows keep the caller's order.
         let mut outputs = 0;
@@ -1306,7 +1317,9 @@ impl GpuModel {
         let row = stride(self.plan.vocab) * 4;
         for i in 0..shape.outputs {
             let bytes = &self.readback.bytes()[i * row..][..self.plan.vocab * 4];
-            out.push(bytemuck::cast_slice(bytes).to_vec());
+            let to = out.next().context("more results than were asked for")?;
+            to.clear();
+            to.extend_from_slice(bytemuck::cast_slice(bytes));
         }
         Ok(())
     }
@@ -1577,9 +1590,10 @@ impl GpuModel {
                                 (whole(*t), scales(*t))
                             };
                             let q = [(quant.0.raw, 0), (quant.1.raw, 0)];
-                            if n == 1 {
+                            if n <= FEW {
                                 let binds = [wb, sb, slot(*x), y];
-                                r.run(Shader::Matvec, q4, &[8, 16], &binds, &[k as u32], rows / 16, 1)?;
+                                let spec = [8, 16, n as u32];
+                                r.run(Shader::Matvec, q4, &spec, &binds, &[k as u32, st, xst], rows / 16, 1)?;
                                 continue;
                             }
                             // q, k and v share one conversion of their input.
@@ -1591,9 +1605,11 @@ impl GpuModel {
                                 mirrored = Some((plan.slots[x.0], half));
                             }
                             let tt = tiles.min(4);
+                            // With few tokens, smaller workgroups, or there are too few to keep the GPU busy.
+                            let rt = if tt < 4 { 2 } else { 4 };
                             let (shader, spec) = match how {
-                                Multiply::Int8(depth) => (Shader::MatmulInt8, vec![tt as u32, 4, depth]),
-                                Multiply::Half => (Shader::MatmulHalf, vec![tt as u32, 4]),
+                                Multiply::Int8(depth) => (Shader::MatmulInt8, vec![tt as u32, rt as u32, depth]),
+                                Multiply::Half => (Shader::MatmulHalf, vec![tt as u32, rt as u32]),
                                 Multiply::Dot => (Shader::MatmulDot, vec![]),
                                 Multiply::Plain => (Shader::MatmulPlain, vec![]),
                             };
@@ -1603,7 +1619,15 @@ impl GpuModel {
                                 r.run(shader, q4, &spec, &binds, &[k as u32, st, xst, 0], rows / 16, across)?;
                             } else {
                                 let binds = [wb, sb, q[0], y, q[1]];
-                                r.run(shader, q4, &spec, &binds, &[k as u32, st, 0], rows / how.rows(), across)?;
+                                r.run(
+                                    shader,
+                                    q4,
+                                    &spec,
+                                    &binds,
+                                    &[k as u32, st, 0],
+                                    rows / if how.rows() == 64 { rt * 16 } else { 16 },
+                                    across,
+                                )?;
                             }
                         }
                         Op::RmsNorm { x, scale, group, eps, .. } => {

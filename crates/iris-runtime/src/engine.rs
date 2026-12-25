@@ -750,6 +750,8 @@ struct Model {
     queue: Vec<Box<Job>>,
     active: Vec<Active>,
     slots: Vec<Slot>,
+    /// Results of the last step, kept to reuse their memory.
+    rows: Vec<Vec<f32>>,
     clock: u64,
     /// When the model was last needed.
     used: Instant,
@@ -898,6 +900,7 @@ impl Worker {
                 queue: vec![],
                 active: vec![],
                 slots: vec![],
+                rows: vec![],
                 clock: 0,
                 used: Instant::now(),
                 error: None,
@@ -1334,10 +1337,11 @@ impl Worker {
         }
         let hot = m.hot.as_mut().unwrap();
         hot.expect(&next);
-        let mut rows = hot.forward(&batch, loops)?.into_iter();
+        hot.forward_into(&batch, loops, &mut m.rows)?;
+        let mut rows = m.rows.iter_mut();
 
         let mut ended = vec![];
-        let mut picking = vec![None; m.active.len()];
+        let mut picking: Vec<_> = (0..m.active.len()).map(|_| None).collect();
         for (i, n) in share {
             let a = &mut m.active[i];
             a.done += n;
@@ -1355,7 +1359,7 @@ impl Worker {
             .par_iter_mut()
             .zip(picking)
             .enumerate()
-            .filter_map(|(i, (a, logits))| logits.map(|mut l| advance(a, &mut l, ctx).map(|r| (i, r))))
+            .filter_map(|(i, (a, logits))| logits.map(|l| advance(a, l, ctx).map(|r| (i, r))))
             .collect::<Result<_>>()?;
         ended.extend(picked.into_iter().filter(|(_, r)| r.is_some()));
         ended.sort_by_key(|e| std::cmp::Reverse(e.0));
