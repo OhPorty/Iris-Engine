@@ -12,7 +12,7 @@ layout(local_size_x_id = 1) in;
 layout(constant_id = 1) const uint L = 64; // workgroup size, a multiple of 64
 layout(constant_id = 3) const uint N = 1; // heads per workgroup
 layout(constant_id = 0) const uint D = 64; // values per head, a multiple of 8
-layout(push_constant) uniform P { uint stride, heads, kv_heads, ctx, base, list; float scale; uint each, most, window, splits; }; // window: tokens in reach, 0 for all
+layout(push_constant) uniform P { uint stride, heads, kv_heads, ctx, base, list; float scale; uint each, most, window, splits, skip; }; // window: tokens in reach, 0 for all
 layout(binding = 0) readonly buffer Q { vec4 q[]; };
 layout(binding = 1) readonly buffer CK { uvec4 k[]; }; // W values each
 layout(binding = 2) readonly buffer CV { uvec4 v[]; };
@@ -66,6 +66,10 @@ void main() {
     if (window != 0 && len > window) {
         first = len - window;
         len = window;
+    }
+        if (skip != 0 && first == 0 && t.pos > 0) {
+        first = 1;
+        len--;
     }
     if (BLOCK != 0) {
         // The chosen blocks one after another, then the tokens after the last complete block.

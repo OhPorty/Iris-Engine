@@ -50,7 +50,7 @@ if it has to.
 - `model` arrives for models you opened, once right away and again on every change. States: `cold` (on disk), `warm` (in
   system memory), `loading`, `ready`. `error` says why loading failed.
 - `text` always holds whole characters. Join the pieces in order.
-- `forced_tokens` were dictated by the format, and `guessed_tokens` were guessed right by a looped model. Both save time.
+- `forced_tokens` were dictated by the format, and `guessed_tokens` were guessed right with extra layers (MTP) or fewer loops. Both save time.
 - Each request ends with exactly one `done` or `error`. Text received before either is valid.
 - `error` with a null `id` is about a message that doesn't belong to a running request.
 

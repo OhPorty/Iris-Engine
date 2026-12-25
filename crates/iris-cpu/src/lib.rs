@@ -1,7 +1,10 @@
 //! Reference backend: plain loops, 32-bit floats, one buffer per value. Used to check the GPU.
 use anyhow::{Result, ensure};
 use half::f16;
-use iris_model::{Attention, Binary, BlockIndex, DeltaNet, Moe, Op, Plan, Score, StateKind, TensorKind, Token, Unary};
+use iris_model::{
+    Attention, Binary, BlockIndex, DeltaNet, Loops, Moe, Op, Plan, Score, Section, StateKind, TensorKind, Token, Unary,
+    Value,
+};
 use iris_store::{Format, Store, dequantize};
 
 /// Imitates the GPU's rounding, to tell its effect apart from mistakes.
@@ -30,6 +33,7 @@ pub struct CpuModel {
 impl CpuModel {
     pub fn load(plan: Plan, store: &Store, seqs: usize, ctx: usize) -> Result<CpuModel> {
         let mut tensors = vec![];
+        let plan = plan.with_tensors(|name| store.get(name).is_ok());
         for t in &plan.tensors {
             let e = store.get(&t.name)?;
             ensure!((e.rows, e.cols) == (t.rows, t.cols), "{} has the wrong shape", t.name);
@@ -50,7 +54,7 @@ impl CpuModel {
                         let n = seqs * ctx * kv_heads * head_dim;
                         (n, n)
                     }
-                    StateKind::Conv { width, .. } => (seqs * ctx * width, 0),
+                    StateKind::Conv { width, .. } | StateKind::Previous { width } => (seqs * ctx * width, 0),
                     StateKind::Index { dim, .. } => (seqs * ctx * dim, 0),
                     StateKind::Recurrent { size } => (seqs * size, 0),
                 };
@@ -62,6 +66,12 @@ impl CpuModel {
 
     /// Processes a batch and returns logits for each token that asked for them, in order.
     pub fn forward(&mut self, batch: &[Token], loops: Option<usize>) -> Result<Vec<Vec<f32>>> {
+        Ok(self.forward_both(batch, loops)?.0)
+    }
+
+    /// The same, and what the guessing head makes of each of those tokens, knowing the model's state only up to the one
+    /// before. Its answer for the first token of a sequence means nothing.
+    pub fn forward_both(&mut self, batch: &[Token], loops: Option<usize>) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
         let CpuModel { plan, tensors, ctx, kv, history, round, kv8 } = self;
         let (round, kv8) = (*round, *kv8);
         let exact = plan.exact_outputs();
@@ -69,7 +79,8 @@ impl CpuModel {
             history[t.seq as usize][t.pos as usize] = t.id;
         }
         let mut vals: Vec<Vec<f32>> = vec![vec![]; plan.widths.len()];
-        for s in &plan.sections {
+        let head = plan.head.iter().map(|h| Section { ops: h.ops.clone(), loops: Loops::ONCE });
+        for s in plan.sections.iter().cloned().chain(head) {
             for pass in 0..s.loops.resolve(loops)? {
                 for op in &plan.ops[s.ops.clone()] {
                     let out = match op {
@@ -183,11 +194,22 @@ impl CpuModel {
                         Op::Slice { x, group, start, len, .. } => {
                             vals[x.0].chunks_exact(*group).flat_map(|g| g[*start..][..*len].to_vec()).collect()
                         }
+                        Op::Previous { x, state, .. } => {
+                            let w = plan.widths[x.0];
+                            let kept = &mut kv[*state][pass].0;
+                            let at = |t: &Token, back: usize| (t.seq as usize * *ctx + t.pos as usize - back) * w;
+                            for (t, x) in batch.iter().zip(vals[x.0].chunks_exact(w)) {
+                                kept[at(t, 0)..][..w].copy_from_slice(x);
+                            }
+                            let before =
+                                |t: &Token| if t.pos == 0 { vec![0.0; w] } else { kept[at(t, 1)..][..w].to_vec() };
+                            batch.iter().flat_map(before).collect()
+                        }
                         Op::DeltaNet { q, k, v, beta, decay, state, spec, .. } => {
                             let inputs = [q, k, v, beta, decay].map(|x| vals[x.0].as_slice());
                             delta_net(batch, inputs, &mut kv[*state][pass].0, spec)
                         }
-                        Op::Attention { q, k, v, state, spec, index, .. } => {
+                        Op::Attention { q, k, v, state, spec, index, skip_first, .. } => {
                             let allowed = index.as_ref().map(|i| {
                                 let keys = &mut kv[i.state][pass].0;
                                 select_blocks(batch, *ctx, &vals[i.q.0], &vals[i.k.0], &tensors[i.scale.0], keys, i)
@@ -210,6 +232,7 @@ impl CpuModel {
                                 &mut kv[*state][pass],
                                 spec,
                                 allowed.as_deref(),
+                                *skip_first,
                             )
                         }
                         Op::Unary { f, x, .. } => vals[x.0].iter().map(|&v| unary(*f, v)).collect(),
@@ -233,7 +256,8 @@ impl CpuModel {
                 }
             }
         }
-        Ok(vals[plan.logits.0].chunks_exact(plan.vocab).map(<[f32]>::to_vec).collect())
+        let rows = |v: Value| -> Vec<Vec<f32>> { vals[v.0].chunks_exact(plan.vocab).map(<[f32]>::to_vec).collect() };
+        Ok((rows(plan.logits), plan.head.as_ref().map_or(vec![], |h| rows(h.logits))))
     }
 }
 
@@ -349,6 +373,7 @@ fn attention(
     cache: &mut (Vec<f32>, Vec<f32>),
     a: &Attention,
     allowed: Option<&[Vec<bool>]>,
+    skip_first: bool,
 ) -> Vec<f32> {
     let (d, kw) = (a.head_dim, a.kv_heads * a.head_dim);
     for (i, t) in batch.iter().enumerate() {
@@ -370,6 +395,9 @@ fn attention(
             }
             if let Some(allowed) = allowed {
                 s.iter_mut().zip(&allowed[i]).filter(|x| !x.1).for_each(|x| *x.0 = f32::NEG_INFINITY);
+            }
+            if skip_first && t.pos > 0 {
+                s[0] = f32::NEG_INFINITY;
             }
             let top = s.iter().copied().fold(f32::MIN, f32::max);
             s.iter_mut().for_each(|x| *x = (*x - top).exp());

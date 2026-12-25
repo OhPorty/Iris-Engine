@@ -13,6 +13,7 @@ const SHADERS: &[&str] = &[
     "spread",
     "conv",
     "conv_keep",
+    "previous",
     "slice",
     "merge",
     "index_block",
@@ -47,7 +48,13 @@ fn main() {
     // The "x" builds pick their rows by expert; the "y" ones can also read them from system memory.
     let experts = EXPERT_SHADERS.iter().flat_map(|n| [(n, "4", "x"), (n, "8", "x"), (n, "4", "y"), (n, "8", "y")]);
     // The "w" builds keep their history in 32 bits.
-    let conv = [(&"conv", "", ""), (&"conv", "", "w"), (&"conv_keep", "", ""), (&"conv_keep", "", "w")];
+    let conv = [
+        (&"conv", "", ""),
+        (&"conv", "", "w"),
+        (&"conv_keep", "", ""),
+        (&"conv_keep", "", "w"),
+        (&"previous", "", "w"),
+    ];
     // The "c" builds read an 8-bit cache.
     let cached = [(&"attention", "", "c"), (&"attention_coop", "", "c")];
     for (name, bits, variant) in

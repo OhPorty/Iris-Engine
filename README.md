@@ -62,7 +62,8 @@ Read these first, in the Iris repository:
 - ARCHITECTURE.md, the sections "Models" and "Correctness"
 - crates/iris-model/src/lib.rs and blocks.rs: every operation available
 - crates/iris-testkit/src/lib.rs: ExampleDecoder is a complete adapter to copy from; ExampleMoe,
-  ExampleEngram and ExampleHybrid show experts, on-disk tables and linear attention,
+  ExampleEngram and ExampleHybrid show experts, on-disk tables and linear attention, ExampleHead a guessing
+  head (multi-token prediction),
   and ExampleCombined wires everything together
 - tools/make_reference.py: how a reference test is made without downloading weights
 
@@ -78,7 +79,7 @@ Steps:
    transformers or the model's own repository).
 2. List every operation it uses, in order, and match each to an Iris operation. Look closely at: normalization type
    and position, bias terms, attention scaling, head size, rotary position details (theta, scaling, partial or
-   interleaved rotation), extra norms on queries and keys, embedding or logit scaling, tied embeddings, and layers
+   interleaved rotation), extra norms on queries and keys, guessing heads (`mtp_*` or `num_nextn_predict_layers`), embedding or logit scaling, tied embeddings, and layers
    that differ from the others. Show me this list before writing code.
 3. Create a crate `iris-<model>` with a struct that implements `iris_model::Adapter`. Read every size from the
    config; do not hard-code them. Return an error for config options you don't support.
@@ -104,7 +105,8 @@ original model next to it, and add `gguf_name` to the adapter, because GGUF file
 What an adapter can use today: attention with shared key/value heads, with or without rotary positions (full or partial), query/key normalization,
 gating and sliding windows; sparse attention over scored blocks; linear attention (gated DeltaNet, also with several updates per token); parallel residual streams; RMS norm, linear layers, biases, feed-forward layers, mixture of experts, on-disk n-gram
 tables (Engram), causal depthwise convolutions, gating, common activations, scaling, tied embeddings, and looped blocks with vectors that depend on the pass. Matrix
-input widths must be multiples of 32 and head sizes multiples of 8. Not available yet: multi-token prediction (MTP) heads, layer norm, and vision
+input widths must be multiples of 32 and head sizes multiples of 8. Extra layers for guessing ahead
+(multi-token prediction, MTP) are described with `finish_with_head`. Not available yet: layer norm, and vision
 or audio input.
 
 ### 8 or 4 bits?

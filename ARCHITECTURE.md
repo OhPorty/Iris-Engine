@@ -135,8 +135,16 @@ guesses borrow the first pass's cache and state, so they need none of their own.
 With Dory 2.0 4B at 4 loops, RTX 2060, one request: reasoning went from 18.5 to 23.0 tokens/s, free text from 18.3 to 20.2, and JSON from
 23.9 to 24.3. One loop costs 24 ms, four cost 54, and checking four tokens costs 83, so even perfect guesses would give 1.4 times.
 
-The same check-and-settle step (`GpuModel::check`) can serve other sources of guesses. Multi-token prediction heads (MTP) and draft
-models aren't supported yet.
+**Guessing heads (multi-token prediction, MTP).** Many models come with a layer or two trained to guess the token after next from the
+model's state after one token and the embedding of the next. An adapter describes them with `PlanBuilder::finish_with_head`. They use
+the same check as loop drafting, but a guess costs one layer and the output matrix instead of a whole loop.
+
+- The head has a history of its own. After ordinary steps only what feeds it runs, which for attention is the way to its keys and
+  values. The whole head runs only to guess.
+- For a second and third guess the head goes on from its own state. Models are trained for a fixed number of guesses, usually one, so
+  those are right less often. The engine measures that and guesses no further than it pays.
+- Quantizing tools often drop the head. Such files convert and run, only without guessing.
+- Draft models, separate small models that guess for a large one, aren't supported.
 
 ## Weight formats
 

@@ -4,8 +4,8 @@ use iris_runtime::{
     context, set_context,
 };
 use iris_testkit::{
-    EXAMPLE_ARCHITECTURE, EXAMPLE_LOOPED, ExampleCombined, ExampleDecoder, ExampleEngram, ExampleHybrid, ExampleLooped,
-    ExampleMoe, TempDir, tiny_looped_model, tiny_model,
+    EXAMPLE_ARCHITECTURE, EXAMPLE_HEAD, EXAMPLE_LOOPED, ExampleCombined, ExampleDecoder, ExampleEngram, ExampleHead,
+    ExampleHybrid, ExampleLooped, ExampleMoe, TempDir, tiny_guessing_model, tiny_model,
 };
 use serde_json::{Value, json};
 use std::{
@@ -14,7 +14,10 @@ use std::{
 };
 
 fn registry() -> Registry {
-    Registry::new().with(EXAMPLE_ARCHITECTURE, ExampleDecoder).with(EXAMPLE_LOOPED, ExampleLooped)
+    Registry::new()
+        .with(EXAMPLE_ARCHITECTURE, ExampleDecoder)
+        .with(EXAMPLE_LOOPED, ExampleLooped)
+        .with(EXAMPLE_HEAD, ExampleHead)
 }
 
 fn start(dir: &TempDir, change: impl FnOnce(&mut Config)) -> Engine {
@@ -446,8 +449,14 @@ fn fewer_requests_run_at_once_if_memory_is_short() {
 /// Guessing with fewer loops may only change how fast a looped model writes.
 #[test]
 fn drafting_changes_nothing_but_speed() {
+    for (architecture, recurrent) in [(EXAMPLE_LOOPED, true), (EXAMPLE_HEAD, true), (EXAMPLE_HEAD, false)] {
+        drafting(architecture, recurrent);
+    }
+}
+
+fn drafting(architecture: &str, recurrent: bool) {
     let dir = TempDir::new().unwrap();
-    tiny_looped_model(&dir.0.join("tiny.iris"), 3).unwrap();
+    tiny_guessing_model(&dir.0.join("tiny.iris"), architecture, recurrent, 3).unwrap();
     let object = json!({ "type": "object", "additionalProperties": false, "required": ["name", "kinds", "price"], "properties": {
         "name": { "type": "string", "maxLength": 12 }, "kinds": { "type": "array", "items": { "enum": ["rare", "raw"] }, "minItems": 1, "maxItems": 4 },
         "price": { "type": "integer", "minimum": 1, "maximum": 900 } } });
@@ -458,11 +467,11 @@ fn drafting_changes_nothing_but_speed() {
         json!({ "format": { "regex": "(yes|no|maybe) [a-c]{3,9}!" } }),
         json!({ "format": { "regex": "[ab]{60}" }, "stop": ["ba"] }),
         json!({ "format": { "regex": "[ab]{60}" }, "repetition_penalty": 1.3 }),
-        json!({ "loops": 2 }),
+        json!({ "loops": if architecture == EXAMPLE_LOOPED { 2 } else { 1 } }),
         json!({ "loops": 1 }),
     ];
     let write = |draft: bool| {
-        let e = start(&dir, |c| c.draft = draft);
+        let e = start(&dir, |c| (c.draft, c.draft_always) = (draft, true));
         let mut out = vec![];
         for (i, extra) in asks.iter().enumerate() {
             for max in [1, 2, 7, 60] {
@@ -482,8 +491,12 @@ fn drafting_changes_nothing_but_speed() {
     };
     let (plain, drafted) = (write(false), write(true));
     for (i, (a, b)) in plain.iter().zip(&drafted).enumerate() {
-        assert_eq!(a.0, b.0, "request {i}");
+        assert_eq!(a.0, b.0, "{architecture}, recurrent {recurrent}, request {i}");
         assert_eq!(a.1, 0);
     }
-    assert!(drafted.iter().map(|d| d.1).sum::<usize>() > 10, "nothing was guessed");
+    let right: usize = drafted.iter().map(|d| d.1).sum();
+    println!("{architecture}, recurrent {recurrent}: {right} guesses were right");
+    // The head of a random model knows nothing, so only few of its guesses are right.
+    let least = if architecture == EXAMPLE_LOOPED { 50 } else { 1 };
+    assert!(right >= least, "{architecture}, recurrent {recurrent}: only {right} guesses were right");
 }

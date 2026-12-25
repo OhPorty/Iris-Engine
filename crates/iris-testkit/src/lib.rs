@@ -647,14 +647,60 @@ fn example_model(path: &Path, seed: u64, format: Format, sizes: [usize; 6]) -> R
     random_model(&plan, config, &files, path, format, seed)
 }
 
-/// A small looped model, for `ExampleLooped`.
-pub fn tiny_looped_model(path: &Path, seed: u64) -> Result<()> {
-    let config = json!({ "architectures": [EXAMPLE_LOOPED], "vocab_size": 260, "eos_token_id": 257 });
-    let plan = ExampleLooped.plan(&config)?;
+/// A small model that can guess ahead: `EXAMPLE_LOOPED`, or `EXAMPLE_HEAD` with or without a memory that can't be rewound.
+pub fn tiny_guessing_model(path: &Path, architecture: &str, recurrent: bool, seed: u64) -> Result<()> {
+    let config =
+        json!({ "architectures": [architecture], "vocab_size": 260, "eos_token_id": 257, "recurrent": recurrent });
+    let plan = if architecture == EXAMPLE_HEAD { ExampleHead.plan(&config)? } else { ExampleLooped.plan(&config)? };
     let tokenizer = byte_tokenizer().to_string();
     let files: [(&str, &[u8]); 2] =
         [("tokenizer.json", tokenizer.as_bytes()), ("chat_template.jinja", CHAT_TEMPLATE.as_bytes())];
     random_model(&plan, config, &files, path, Format::Q8, seed)
+}
+
+pub const EXAMPLE_HEAD: &str = "ExampleHead";
+
+/// Two layers and a guessing head (multi-token prediction): it joins the model's state after the token before with the
+/// current token, runs a layer of its own, and shares the output matrix.
+pub struct ExampleHead;
+impl Adapter for ExampleHead {
+    fn plan(&self, config: &Json) -> Result<Plan> {
+        let spec = DeltaNet { key_heads: 2, value_heads: 4, key_dim: 16, value_dim: 24, updates: 1 };
+        let vocab = size(config, "vocab_size")?;
+        let layer = |b: &mut PlanBuilder, x, name: &str, recurrent: bool| {
+            let h = b.rms_norm(x, &format!("{name}.n1"), 1e-6);
+            let h = if recurrent {
+                blocks::gated_delta_net(b, h, &format!("{name}.linear"), spec, 4, 1e-6)
+            } else {
+                let a =
+                    blocks::RotaryAttention { heads: 4, kv_heads: 2, head_dim: 16, theta: 1e4, ..Default::default() };
+                blocks::rotary_attention(b, h, &format!("{name}.attn"), &a)
+            };
+            let x = b.add(x, h);
+            let h = b.rms_norm(x, &format!("{name}.n2"), 1e-6);
+            let h = blocks::gated_ffn(b, h, &format!("{name}.ffn"), 160, Unary::Silu);
+            b.add(x, h)
+        };
+        let mut b = PlanBuilder::new(vocab);
+        let x = b.embed("embed", 64);
+        let x = layer(&mut b, x, "0", config["recurrent"] == true);
+        let hidden = layer(&mut b, x, "1", false);
+        let x = b.outputs(hidden);
+        let x = b.rms_norm(x, "norm", 1e-6);
+        let logits = b.linear(x, "lm_head", vocab);
+        b.finish_with_head(logits, hidden, |b, previous| {
+            let e = b.embed("embed", 64);
+            let e = b.rms_norm(e, "head.embed_norm", 1e-6);
+            let e = b.linear(e, "head.from_embed", 64);
+            let h = b.rms_norm(previous, "head.state_norm", 1e-6);
+            let h = b.linear(h, "head.from_state", 64);
+            let x = b.add(e, h);
+            let x = layer(b, x, "head", false);
+            let y = b.outputs(x);
+            let y = b.rms_norm(y, "head.norm", 1e-6);
+            (x, b.linear(y, "lm_head", vocab))
+        })
+    }
 }
 
 pub const EXAMPLE_LOOPED: &str = "ExampleLooped";

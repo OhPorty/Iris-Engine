@@ -27,11 +27,19 @@ pub fn convert(
             Some(other) if gguf => weights.read_f32(&other),
             _ => weights.read_f32(name),
         };
-        for t in plan.tensors.iter().filter(|t| t.kind == TensorKind::Vector) {
+        for (i, t) in plan.tensors.iter().enumerate() {
+            if t.kind == TensorKind::Table || t.stack.is_some() {
+                continue;
+            }
             let other = if gguf { adapter.gguf_name(&t.name) } else { None };
-            if weights.shape(other.as_ref().unwrap_or(&t.name)).is_none()
-                && let Some(v) = adapter.derive(&config, &t.name, &Files { gguf, read: &read })?
-            {
+            if weights.shape(other.as_ref().unwrap_or(&t.name)).is_none() {
+                let v = match adapter.derive(&config, &t.name, &Files { gguf, read: &read }) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => continue,
+                    // Its parts are missing too: see below.
+                    Err(_) if plan.only_for_head(i) => continue,
+                    Err(e) => return Err(e.context(t.name.clone())),
+                };
                 let (got, want) = (v.len(), t.rows * t.cols);
                 ensure!(got == want, "the adapter made {got} values for {}, which has {want}", t.name);
                 derived.insert(t.name.clone(), v);
@@ -63,6 +71,8 @@ pub fn convert(
             Err(e) => ensure!(name != text::TOKENIZER, "reading {name}: {e}"),
         }
     }
+    // Some files leave out the layers that only serve to guess ahead. The model works without.
+    let plan = plan.with_tensors(|name| weights.shape(name).is_some() || derived.contains_key(name));
     let extra: Vec<_> = extra.iter().map(|(n, d)| (*n, d.as_slice())).collect();
 
     // Shapes are checked before anything is written.
@@ -81,11 +91,11 @@ pub fn convert(
             list.push((t.name.clone(), format, t.rows, t.cols));
             continue;
         }
-        if derived.contains_key(&t.name) {
-            list.push((t.name.clone(), Format::F32, t.rows, t.cols));
-            continue;
-        }
-        let shape = weights.shape(&t.name).with_context(|| format!("the model has no tensor {}", t.name))?;
+        let made = [t.rows, t.cols];
+        let shape = match derived.contains_key(&t.name) {
+            true => &made[if t.kind == TensorKind::Vector && t.rows == 1 { 1.. } else { 0.. }],
+            false => weights.shape(&t.name).with_context(|| format!("the model has no tensor {}", t.name))?,
+        };
         // Vectors may be stored with extra dimensions of 1.
         let want = if t.kind == TensorKind::Vector && t.rows == 1 { vec![t.cols] } else { vec![t.rows, t.cols] };
         let shape: Vec<_> = shape.iter().copied().filter(|&d| t.kind != TensorKind::Vector || d != 1).collect();
@@ -125,7 +135,9 @@ pub fn convert(
             (_, Some((count, each))) => weights.read_stack(name, count, each, *cols)?,
             _ => weights.read_f32(name)?,
         };
-        plan.tensors[i].adjust.apply(&mut values);
+        if !gguf {
+            plan.tensors[i].adjust.apply(&mut values);
+        }
         let data = quantize(&values, *rows, *cols, *format).with_context(|| name.clone())?;
         w.write(&data)?;
         progress(i + 1, list.len());

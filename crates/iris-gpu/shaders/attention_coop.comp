@@ -12,7 +12,7 @@
 layout(local_size_x_id = 3) in;
 layout(constant_id = 3) const uint GROUP = 32; // 32 per head
 layout(constant_id = 0) const uint D = 64; // values per head, a multiple of 16
-layout(push_constant) uniform P { uint stride, heads, kv_heads, ctx, base, list; float scale; uint each, most, window; }; // window: tokens in reach, 0 for all
+layout(push_constant) uniform P { uint stride, heads, kv_heads, ctx, base, list; float scale; uint each, most, window, splits, skip; }; // window: tokens in reach, 0 for all
 layout(binding = 0) readonly buffer Q { float q[]; };
 #ifdef CACHE8
 layout(binding = 1) readonly buffer CK { uvec4 k[]; }; // 8 bits each, and a scale for every 32: see cache_write8.comp
@@ -101,6 +101,7 @@ void main() {
     // best score goes through shared memory, once per TILES tiles.
     uint inner = BLOCK == 0 ? (t.pos + 1) / (16 * TILES) * (16 * TILES) : 0;
     uint clear = window != 0 && t.pos + 16 > window ? (t.pos + 16 - window + 31) / 32 * 32 : 0;
+    if (skip != 0) clear = max(clear, 32);
     ACC weights = ACC(0.0), tops;
     bool any = false;
     for (uint p0 = start; p0 < len;) {
@@ -170,7 +171,7 @@ void main() {
         uint allowed = 0;
         [[unroll]] for (uint a = 0; a < 16; a++) {
             uint p = p0 + side * 16 + a;
-            bool ok = p < seen && (window == 0 || p + window >= seen);
+            bool ok = p < seen && (window == 0 || p + window >= seen) && (skip == 0 || p > 0 || seen == 1);
             if (BLOCK != 0 && p < tail) ok = (chosen[bits + p / BLOCK / 32] >> (p / BLOCK % 32) & 1) == 1;
             allowed |= uint(ok) << a;
         }

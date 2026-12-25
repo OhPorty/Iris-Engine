@@ -1,10 +1,23 @@
-//! Decides how far ahead a looped model should guess with fewer loops.
+//! Decides how far ahead a model should guess what it will write.
 use iris_model::Plan;
 use std::{collections::HashMap, time::Duration};
 
-/// How many loops to guess with. `None` for models that don't loop.
-pub fn loops(plan: &Plan) -> Option<usize> {
-    plan.sections.iter().map(|s| s.loops).find(|l| l.max > 1 && l.max > l.min).map(|l| l.min)
+/// What makes the guesses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The model's own extra layers (multi-token prediction).
+    Head,
+    /// The model with fewer loops.
+    Loops(usize),
+}
+
+/// `None` for models that can't guess.
+pub fn source(plan: &Plan) -> Option<Source> {
+    if plan.head.is_some() {
+        return Some(Source::Head); // far cheaper than a loop
+    }
+    let looped = plan.sections.iter().map(|s| s.loops).find(|l| l.max > l.min);
+    looped.map(|l| Source::Loops(l.min))
 }
 
 /// How long things have taken lately, in seconds.

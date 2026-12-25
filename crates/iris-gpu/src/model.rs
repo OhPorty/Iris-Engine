@@ -2,7 +2,9 @@
 use crate::device::{BINDINGS, Buffer, Gpu, Place};
 use anyhow::{Context, Result, ensure};
 use ash::vk;
-use iris_model::{Binary, Moe, Op, Plan, Score, Section, StateKind, Tensor, TensorKind, Token, Unary, Value};
+use iris_model::{
+    Binary, Loops, Moe, Op, Plan, Score, Section, StateKind, StateSpec, Tensor, TensorKind, Token, Unary, Value,
+};
 use iris_store::{Format, Store, TableReader};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -100,6 +102,7 @@ enum Shader {
     Spread,
     Conv,
     ConvKeep,
+    Previous,
     Slice,
     Merge,
     IndexBlock,
@@ -134,6 +137,7 @@ impl Shader {
             | Shader::MatmulHalf
             | Shader::MatmulDot
             | Shader::MatmulPlain
+            | Shader::Previous
             | Shader::Rope => &[3],
             Shader::Map | Shader::RmsNorm | Shader::Gather => &[2],
             Shader::CacheWrite => &[2, 3],
@@ -199,6 +203,8 @@ impl Shader {
             (Shader::Conv, true) => spv!("convw"),
             (Shader::ConvKeep, false) => spv!("conv_keep"),
             (Shader::ConvKeep, true) => spv!("conv_keepw"),
+            (Shader::Previous, false) => spv!("previous"),
+            (Shader::Previous, true) => spv!("previousw"),
             (Shader::Slice, _) => spv!("slice"),
             (Shader::Merge, _) => spv!("merge"),
             (Shader::IndexBlock, _) => spv!("index_block"),
@@ -305,6 +311,8 @@ struct Shape {
     outputs: usize,
     /// Whether a token processed singly has a long history.
     long: bool,
+    /// Run only the guessing head.
+    head: bool,
     loops: Option<usize>,
     profiling: bool,
 }
@@ -323,7 +331,7 @@ struct Recorded {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Try {
     No,
-    Guess { more: bool },
+    Guess { more: bool, head: bool },
     Check,
 }
 
@@ -347,6 +355,9 @@ const REWIND: usize = 4096;
 /// Up to this many tokens, weights are streamed once for all of them instead of being multiplied in large tiles.
 pub const FEW: usize = 4;
 
+/// Tokens whose state is kept for a guessing head. After cutting back further, one guess has less to go on.
+const LATEST: usize = 64;
+
 /// History from which single tokens' attention is worth splitting, and how many workgroups to split it into.
 const LONG: usize = 1024;
 const SPLIT_GROUPS: usize = 128;
@@ -365,8 +376,8 @@ fn state_copies(opt: &Options) -> usize {
 
 /// Bytes of VRAM one conversation of up to `opt.ctx` tokens takes.
 pub fn conversation_bytes(plan: &Plan, opt: &Options) -> u64 {
-    let of = |s: &iris_model::StateSpec| {
-        let (k, v) = state_bytes(plan, s.kind, opt);
+    let of = |s: &StateSpec| {
+        let (k, v) = state_bytes(plan, s, opt);
         (s.copies * (k + v)) as u64
     };
     plan.states.iter().map(of).sum()
@@ -394,9 +405,12 @@ fn scales_at(heads: usize, ctx: usize, head_dim: usize) -> u64 {
     (heads * cache_len(ctx) * head_dim) as u64
 }
 
-fn state_bytes(plan: &Plan, kind: StateKind, opt: &Options) -> (usize, usize) {
+fn state_bytes(plan: &Plan, state: &StateSpec, opt: &Options) -> (usize, usize) {
+    if state.head && !opt.guesses {
+        return (0, 0);
+    }
     let (ctx, kv8) = (opt.ctx, opt.kv8);
-    match kind {
+    match state.kind {
         StateKind::Attention { kv_heads, head_dim } => {
             let per_head = if in_8_bits(kv8, head_dim) { head_dim + head_dim.div_ceil(32) * 2 } else { head_dim * 2 };
             let n = cache_len(ctx) * kv_heads * per_head;
@@ -404,6 +418,7 @@ fn state_bytes(plan: &Plan, kind: StateKind, opt: &Options) -> (usize, usize) {
         }
         StateKind::Conv { width, reach } => (conv_keep(plan, reach, opt) * width * conv_bytes(plan), 0),
         StateKind::Recurrent { size } => (size * 4 * state_copies(opt), 0),
+        StateKind::Previous { width } => (LATEST * width * conv_bytes(plan), 0),
         StateKind::Index { dim, block } => {
             let blocks = index_len(ctx, block) / block;
             (blocks * block * dim * 4, blocks * dim * 4)
@@ -745,7 +760,7 @@ impl GpuModel {
     pub fn fitting_seqs(gpu: &Gpu, plan: &Plan, weights: u64, opt: &Options) -> Result<usize> {
         let each = conversation_bytes(plan, opt).max(1);
         let largest = plan.states.iter().map(|s| {
-            let (k, v) = state_bytes(plan, s.kind, opt);
+            let (k, v) = state_bytes(plan, s, opt);
             (s.copies * k.max(v)) as u64
         });
         let free = gpu.free_vram().saturating_sub(RESERVE).min(opt.vram.unwrap_or(u64::MAX));
@@ -769,6 +784,8 @@ impl GpuModel {
         ensure!(opt.seqs > 0 && opt.ctx > 0 && opt.batch > 0, "seqs, ctx and batch must be at least 1");
         let batch = opt.batch.next_multiple_of(64);
         let opt = Options { batch, ..opt };
+        let plan = plan.with_tensors(|name| store.get(name).is_ok());
+        let plan = if opt.guesses { plan } else { plan.without_head() };
         let before = gpu.used.load(Ordering::Relaxed);
         let dev = &gpu.dev;
         let buf = |size: usize| Buffer::new(gpu, size as u64, false);
@@ -790,7 +807,7 @@ impl GpuModel {
             .states
             .iter()
             .map(|s| {
-                let (k, v) = state_bytes(&plan, s.kind, &opt);
+                let (k, v) = state_bytes(&plan, s, &opt);
                 let n = s.copies * opt.seqs;
                 Ok((buf(n * k)?, buf(n * v)?))
             })
@@ -925,10 +942,15 @@ impl GpuModel {
             let tokens = runs * 16 + singles;
             let (runs, singles) = if matrix { (runs, singles) } else { (0, tokens) };
             // Asking for as many logits as tokens covers the output layer's batched kernels too.
-            for (outputs, long) in [(1, false), (tokens, false), (1, true)] {
+            for (outputs, long, head) in
+                [(1, false, false), (tokens, false, false), (1, true, false), (1, false, true), (1, true, true)]
+            {
+                if head && !(tokens == 1 && self.opt.guesses && self.plan.head.is_some()) {
+                    continue;
+                }
                 let long = long && singles > 0 && self.opt.ctx > LONG;
                 let seqs = !self.plan.rewindable() as usize;
-                let shape = Shape { tokens, runs, singles, seqs, outputs, long, loops: None, profiling: false };
+                let shape = Shape { tokens, runs, singles, seqs, outputs, long, head, loops: None, profiling: false };
                 if !self.recorded.contains_key(&shape) {
                     self.record(shape)?;
                 }
@@ -1145,8 +1167,8 @@ impl GpuModel {
     fn state_regions(&self, seq: usize, len: usize, loops: Option<usize>) -> Result<Vec<(vk::Buffer, u64, u64)>> {
         ensure!(seq < self.opt.seqs && len <= self.opt.ctx, "sequence {seq} with {len} tokens is out of range");
         let mut out = vec![];
-        for (s, (k, v)) in self.plan.states.iter().zip(&self.kv) {
-            let step = state_bytes(&self.plan, s.kind, &self.opt).0 as u64;
+        for (s, (k, v)) in self.plan.states.iter().zip(&self.kv).filter(|(s, _)| self.opt.guesses || !s.head) {
+            let step = state_bytes(&self.plan, s, &self.opt).0 as u64;
             for pass in 0..loops.unwrap_or(s.copies).min(s.copies) {
                 let at = (pass * self.opt.seqs + seq) as u64 * step;
                 match s.kind {
@@ -1176,6 +1198,9 @@ impl GpuModel {
                     }
                     StateKind::Recurrent { size } => {
                         out.push((k.raw, at + (self.current[seq] * size * 4) as u64, (size * 4) as u64))
+                    }
+                    StateKind::Previous { width } => {
+                        out.push((k.raw, at, (LATEST.min(len) * width * conv_bytes(&self.plan)) as u64))
                     }
                     StateKind::Index { dim, block } => {
                         out.push((k.raw, at, (len * dim * 4) as u64));
@@ -1278,7 +1303,14 @@ impl GpuModel {
     /// previous guess instead. Needs `Options::guesses`.
     pub fn guess(&mut self, tokens: &[Token], loops: Option<usize>, more: bool, out: &mut Vec<Vec<f32>>) -> Result<()> {
         ensure!(self.opt.guesses, "this model was loaded without room for guesses");
-        self.process(tokens, loops, Try::Guess { more }, out)
+        self.process(tokens, loops, Try::Guess { more, head: false }, out)
+    }
+
+    /// The same with only the guessing head, for models that have one. Takes one token per sequence at a time.
+    pub fn guess_with_head(&mut self, tokens: &[Token], more: bool, out: &mut Vec<Vec<f32>>) -> Result<()> {
+        ensure!(self.opt.guesses && self.plan.head.is_some(), "this model was loaded without a guessing head");
+        ensure!(tokens.windows(2).all(|t| t[0].seq != t[1].seq), "the head guesses one token at a time");
+        self.process(tokens, None, Try::Guess { more, head: true }, out)
     }
 
     /// Processes up to [`FEW`] tokens in all, of which the last of each sequence may turn out wrong. Call
@@ -1355,7 +1387,7 @@ impl GpuModel {
                 ensure!(g.iter().enumerate().all(|(i, r)| r.0.pos as usize == pos + i), "tokens must be consecutive");
                 let known = match how {
                     Try::No => pos == 0 || (pos <= self.lengths[seq] && self.can_cut(seq, pos)),
-                    Try::Guess { more: true } => pos == self.tried[seq],
+                    Try::Guess { more: true, .. } => pos == self.tried[seq],
                     _ => pos == self.lengths[seq],
                 };
                 ensure!(known, "sequence {seq} is at {}, not {pos}", self.lengths[seq]);
@@ -1366,7 +1398,9 @@ impl GpuModel {
             // Where each token's state goes: over the current one, or into the spare copies.
             let (from, to): (u32, Box<dyn Fn(usize) -> u32>) = match how {
                 Try::No => (copy(0), Box::new(move |i| if i == last { copy(0) } else { NONE })),
-                Try::Guess { more } => (copy(more as usize), Box::new(move |i| if i == last { copy(1) } else { NONE })),
+                Try::Guess { more, .. } => {
+                    (copy(more as usize), Box::new(move |i| if i == last { copy(1) } else { NONE }))
+                }
                 Try::Check => (copy(0), Box::new(move |i| copy(i + 1))),
             };
             let end = pos + g.len();
@@ -1411,6 +1445,7 @@ impl GpuModel {
             seqs: if plan_rewindable { 0 } else { groups.len() },
             outputs: outputs as usize,
             long: singles.iter().any(|&i| batch[i as usize].pos as usize >= LONG),
+            head: how == Try::Guess { more: true, head: true } || how == Try::Guess { more: false, head: true },
             loops,
             profiling: self.timer.is_some(),
         };
@@ -1518,6 +1553,8 @@ impl GpuModel {
         let rec = unsafe {
             let cost = |s: &Section| self.plan.ops[s.ops.clone()].iter().map(dispatches).sum::<usize>();
             let runs: usize = self.plan.sections.iter().zip(&passes).map(|(s, n)| cost(s) * n).sum();
+            let head = self.plan.head.iter().map(|h| cost(&Section { ops: h.ops.clone(), loops: Loops::ONCE }) + 1);
+            let runs = runs + head.sum::<usize>();
             let sets = runs as u32;
             let ty = vk::DescriptorType::STORAGE_BUFFER;
             let size = [vk::DescriptorPoolSize { ty, descriptor_count: sets * BINDINGS as u32 }];
@@ -1609,11 +1646,39 @@ impl GpuModel {
             p => p == Precision::Fast,
         };
 
-        for (s, &passes) in plan.sections.iter().zip(passes) {
-            for pass in 0..passes {
-                for op in &plan.ops[s.ops.clone()] {
+        // Operations with their pass. After the model itself comes the upkeep of its guessing head, if that is in use.
+        let head = plan.head.as_ref().filter(|_| opt.guesses);
+        let mut todo: Vec<(usize, usize)> = vec![];
+        if shape.head {
+            todo.extend(head.context("there is no guessing head")?.ops.clone().map(|i| (i, 0)));
+        } else {
+            for (s, &passes) in plan.sections.iter().zip(passes) {
+                (0..passes).for_each(|pass| todo.extend(s.ops.clone().map(|i| (i, pass))));
+            }
+        }
+        let model_ops = todo.len();
+        if head.is_some() && !shape.head {
+            todo.extend(plan.head_upkeep().into_iter().map(|i| (i, 0)));
+        }
+        let results = |r: &mut Recorder, from: Value| {
+            if shape.outputs > 0 {
+                let region = [vk::BufferCopy::default().size((shape.outputs * stride(plan.vocab) * 4) as u64)];
+                r.barrier();
+                unsafe { dev.cmd_copy_buffer(r.cmd, slot(from).0, self.readback.raw, &region) };
+                r.barrier();
+            }
+        };
+        for (at, &(i, pass)) in todo.iter().enumerate() {
+            {
+                {
+                    let op = &plan.ops[i];
+                    let upkeep = at >= model_ops;
+                    if at == model_ops {
+                        results(&mut r, plan.logits);
+                        (n, mirrored) = (shape.tokens, None);
+                    }
                     if n == 0 {
-                        break; // nothing after `Outputs` to compute
+                        continue; // nothing after `Outputs` to compute
                     }
                     let y = slot(op.out());
                     let (w, st) = (width(op.out()), stride(width(op.out())) as u32);
@@ -1662,6 +1727,15 @@ impl GpuModel {
                             r.run(Shader::Conv, wide, &[], &binds, &push, per4, n)?;
                             let push = [w as u32, st, keep, base];
                             r.run(Shader::ConvKeep, wide, &[], &[slot(*x), tokens, cache], &push, per4, n)?;
+                        }
+                        Op::Previous { x, state, .. } => {
+                            let (cache, wide) = ((kv[*state].0.raw, 0), conv_bytes(plan) == 4);
+                            let push = [w as u32, st, LATEST as u32, 0, shape.head as u32];
+                            r.run(Shader::Previous, wide, &[], &[slot(*x), tokens, cache, y], &push, per4, n)?;
+                            if !shape.head {
+                                let binds = [slot(*x), tokens, cache];
+                                r.run(Shader::ConvKeep, wide, &[], &binds, &push[..4], per4, n)?;
+                            }
                         }
                         Op::Slice { x, group, start, len, .. } => {
                             let push = [w, stride(w), stride(width(*x)), *group, *start, *len].map(|v| v as u32);
@@ -1907,7 +1981,7 @@ impl GpuModel {
                             let push = [w as u32, st, *head_dim as u32, *dims as u32, *pairs as u32];
                             r.run(Shader::Rope, false, &[], &[slot(*x), table, tokens, y], &push, w.div_ceil(64), n)?;
                         }
-                        Op::Attention { q, k, v, state, spec, index, .. } => {
+                        Op::Attention { q, k, v, state, spec, index, skip_first, .. } => {
                             let (ck, cv) = &kv[*state];
                             let kw = width(*k);
                             let (kh, d) = (spec.kv_heads as u32, spec.head_dim as u32);
@@ -1924,6 +1998,9 @@ impl GpuModel {
                                     groups = spec.kv_heads * spec.head_dim.div_ceil(32);
                                 }
                                 r.run(Shader::CacheWrite, kv8, &[], &binds, &push, groups.div_ceil(64), n)?;
+                            }
+                            if upkeep && !wanted_later(plan, &todo[at + 1..], op.out()) {
+                                continue;
                             }
                             let mut binds = vec![slot(*q), (ck.raw, 0), (cv.raw, 0), tokens, y];
                             let (mut each, mut top, mut block) = (0, 0, 0);
@@ -2000,6 +2077,7 @@ impl GpuModel {
                                         top,
                                         spec.window.unwrap_or(0) as u32,
                                         1,
+                                        *skip_first as u32,
                                     ];
                                     let group = attention_group(gpu, d);
                                     let pair = heads_together(gpu, spec.heads / spec.kv_heads, d);
@@ -2052,15 +2130,25 @@ impl GpuModel {
                 }
             }
         }
-        if shape.outputs > 0 {
-            let region = [vk::BufferCopy::default().size((shape.outputs * stride(plan.vocab) * 4) as u64)];
-            r.barrier();
-            unsafe { dev.cmd_copy_buffer(r.cmd, slot(plan.logits).0, self.readback.raw, &region) };
-            r.barrier();
+        if shape.head {
+            let h = head.context("there is no guessing head")?;
+            results(&mut r, h.logits);
+            // The next guess goes on from the head's own state.
+            let w = width(h.carry);
+            let push = [w as u32, stride(w) as u32, LATEST as u32, 0];
+            let binds = [slot(h.carry), tokens, (kv[h.state].0.raw, 0)];
+            r.run(Shader::ConvKeep, conv_bytes(plan) == 4, &[], &binds, &push, (w / 4).div_ceil(64), shape.tokens)?;
+        } else if model_ops == todo.len() {
+            results(&mut r, plan.logits);
         }
         unsafe { dev.end_command_buffer(r.cmd)? };
         Ok((r.log, r.tables))
     }
+}
+
+/// Whether any of these operations uses a value.
+fn wanted_later(plan: &Plan, todo: &[(usize, usize)], v: Value) -> bool {
+    todo.iter().any(|&(i, _)| plan.ops[i].inputs().contains(&v))
 }
 
 /// Splits regions into groups that each fit in the staging buffer. Adds the position within it.

@@ -5,8 +5,8 @@ use iris_model::{
 };
 use iris_store::{Format, Store, TensorFiles, Writer, quantize};
 use iris_testkit::{
-    EXACT_LIMIT, ExampleCombined, ExampleDecoder, ExampleEngram, ExampleHybrid, ExampleMoe, FAST_LIMIT, NgramPicker,
-    Report, conformance, difference, on_gpu, random_weights,
+    EXACT_LIMIT, ExampleCombined, ExampleDecoder, ExampleEngram, ExampleHead, ExampleHybrid, ExampleMoe, FAST_LIMIT,
+    NgramPicker, Report, conformance, difference, on_gpu, random_weights,
 };
 use serde_json::Value as Json;
 use std::{path::PathBuf, sync::Arc};
@@ -634,9 +634,13 @@ fn wrong_guesses_leave_no_trace() {
             let logits = b.linear(x, "embed", 200);
             b.finish(logits).unwrap()
         };
-        for recurrent in [true, false] {
-            let plan = build(recurrent);
-            let file = Temp::new(&format!("guess-{recurrent}"));
+        let with_head = |recurrent| {
+            let config = serde_json::json!({ "vocab_size": 200, "recurrent": recurrent });
+            ExampleHead.plan(&config).unwrap()
+        };
+        for (recurrent, head) in [(true, false), (false, false), (true, true), (false, true)] {
+            let plan = if head { with_head(recurrent) } else { build(recurrent) };
+            let file = Temp::new(&format!("guess-{recurrent}-{head}"));
             random_weights(&plan, &file.0, Format::Q8, 5).unwrap();
             let store = Store::open(&file.0).unwrap();
             let token = |seq, pos: u32, salt| Token { id: (pos * 31 + salt) % 200, seq, pos, logits: true };
@@ -649,9 +653,9 @@ fn wrong_guesses_leave_no_trace() {
                 plain.forward(&prompt, None).unwrap();
                 m.forward(&prompt, None).unwrap();
                 let (mut at, mut out) = ([20u32, 20], vec![]);
-                let mut same = |a: &[Vec<f32>], b: &[Vec<f32>], what: &str| {
+                let same = |a: &[Vec<f32>], b: &[Vec<f32>], what: &str| {
                     let d = difference(a, b);
-                    assert!(d < EXACT_LIMIT, "{}, recurrent {recurrent}, {what}: {d}", gpu.caps.name);
+                    assert!(d < EXACT_LIMIT, "{}, recurrent {recurrent}, head {head}, {what}: {d}", gpu.caps.name);
                 };
                 for round in 0..24u32 {
                     // Alone with up to 3 guesses, or both with 1 each. `right` of them turn out right.
@@ -663,7 +667,10 @@ fn wrong_guesses_leave_no_trace() {
                     for g in 0..guesses {
                         let batch: Vec<_> =
                             seqs.iter().map(|&s| token(s, at[s as usize] + g, if g < right { 0 } else { 5 })).collect();
-                        m.guess(&batch, Some(1), g > 0, &mut out).unwrap();
+                        match head {
+                            true => m.guess_with_head(&batch, g > 0, &mut out).unwrap(),
+                            false => m.guess(&batch, Some(1), g > 0, &mut out).unwrap(),
+                        }
                     }
                     let batch: Vec<_> = seqs
                         .iter()
@@ -693,6 +700,64 @@ fn wrong_guesses_leave_no_trace() {
                         && plain.guess(&prompt[..1], None, false, &mut out).is_err()
                 );
             }
+        }
+    })
+}
+
+/// The guessing head sees the model's state after one token and the next token, and nothing for the first.
+#[test]
+fn guessing_heads_agree() {
+    on_gpu(|| {
+        for recurrent in [true, false] {
+            let config = serde_json::json!({ "vocab_size": 200, "recurrent": recurrent });
+            let plan = ExampleHead.plan(&config).unwrap();
+            let file = Temp::new(&format!("head-{recurrent}"));
+            random_weights(&plan, &file.0, Format::Q8, 5).unwrap();
+            let store = Store::open(&file.0).unwrap();
+            let batch = iris_testkit::prompt(&mut iris_testkit::Rng(4), 200, 1, 60);
+            let (want, guesses) =
+                CpuModel::load(plan.clone(), &store, 2, 64).unwrap().forward_both(&batch, None).unwrap();
+            let mut cpu = CpuModel::load(plan.clone(), &store, 2, 64).unwrap();
+            cpu.round = Round::Half;
+            let (half, half_guesses) = cpu.forward_both(&batch, None).unwrap();
+            // What rounding inputs to 16 bits does to this model by itself.
+            let limit = |a: &[Vec<f32>], b: &[Vec<f32>]| EXACT_LIMIT.max(3.0 * difference(a, b));
+            let (limit, guess_limit) = (limit(&want, &half), limit(&guesses[1..], &half_guesses[1..]));
+            for gpu in gpus() {
+                let opt = Options {
+                    seqs: 2,
+                    ctx: 64,
+                    precision: Precision::Precise,
+                    kv8: false,
+                    guesses: true,
+                    ..Default::default()
+                };
+                let mut m = GpuModel::load(&gpu, plan.clone(), &store, opt).unwrap();
+                let (mut got, mut out, mut at) = (vec![], vec![], 0);
+                // In pieces of many sizes. Before each, the head guesses from what is known so far.
+                for size in [1, 2, 17, 5, 1, 34] {
+                    if at > 0 {
+                        m.guess_with_head(&batch[at..=at], false, &mut out).unwrap();
+                        let d = difference(&guesses[at..=at], &out);
+                        assert!(d < guess_limit, "{}, recurrent {recurrent}, guess at {at}: {d}", gpu.caps.name);
+                    }
+                    got.extend(m.forward(&batch[at..at + size], None).unwrap());
+                    at += size;
+                }
+                let d = difference(&want, &got);
+                assert!(d < limit, "{}, recurrent {recurrent}: {d}", gpu.caps.name);
+            }
+            // Files without the head's tensors work, only without guessing.
+            let short = Temp::new(&format!("headless-{recurrent}"));
+            random_weights(&plan.clone().without_head(), &short.0, Format::Q8, 5).unwrap();
+            let store = Store::open(&short.0).unwrap();
+            assert!(
+                CpuModel::load(plan.clone(), &store, 2, 64).unwrap().forward_both(&batch, None).unwrap().1.is_empty()
+            );
+            let opt = Options { ctx: 64, guesses: true, ..Default::default() };
+            let mut m = GpuModel::load(&gpus()[0], plan.clone(), &store, opt).unwrap();
+            m.forward(&[Token { seq: 0, ..batch[0] }], None).unwrap();
+            assert!(m.guess_with_head(&[Token { seq: 0, ..batch[1] }], false, &mut vec![]).is_err());
         }
     })
 }

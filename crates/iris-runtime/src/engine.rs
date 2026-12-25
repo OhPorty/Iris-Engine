@@ -1,7 +1,7 @@
 //! The engine thread: owns every model on one GPU and decides what each step works on.
 use crate::{
     Registry,
-    draft::{self, Pace},
+    draft::{self, Pace, Source},
     sample::{Sampler, Sampling},
     settings::Limits,
     text::{Format, Message, Text},
@@ -69,9 +69,11 @@ pub struct Config {
     /// "auto", "fast" (8-bit layer inputs) or "precise" (16-bit; prompts are slower). Automatic means
     /// precise for models with linear attention and fast for the rest.
     pub precision: Precision,
-    /// Looped models write faster by guessing a few tokens with the fewest loops and checking them with all of them in
-    /// one step. Results stay the same. Only used while it helps.
+    /// Write faster by guessing a few tokens and checking them all in one step: with a model's own extra layers for that
+    /// (MTP), or with fewer loops for looped models. Results stay the same. Only used while it helps.
     pub draft: bool,
+    /// Guess as far as possible even where it isn't faster. For testing.
+    pub draft_always: bool,
     /// Bits per value for attention's cache of keys and values: 8 or 16. 8 takes about half the memory.
     pub kv_bits: u8,
 }
@@ -93,6 +95,7 @@ impl Default for Config {
             table_cache_mb: 64,
             precision: Precision::Auto,
             draft: true,
+            draft_always: false,
             kv_bits: 8,
         }
     }
@@ -110,7 +113,7 @@ impl Config {
                 Precision::Fast => iris_gpu::Precision::Fast,
                 Precision::Precise => iris_gpu::Precision::Precise,
             },
-            guesses: self.draft && draft::loops(plan).is_some(),
+            guesses: self.draft && draft::source(plan).is_some(),
             kv8: self.kv_bits == 8,
             table_cache: self.table_cache_mb << 20,
             vram: self.vram_mb.map(|m| (m.max(0.0) * 1048576.0) as u64),
@@ -199,7 +202,7 @@ pub struct Done {
     pub output_tokens: usize,
     /// Output tokens dictated by the format, which cost almost nothing.
     pub forced_tokens: usize,
-    /// Output tokens that were guessed correctly with fewer loops, which saved a step each.
+    /// Output tokens that were guessed correctly, which saved a step each.
     pub guessed_tokens: usize,
     /// Milliseconds from the request to the first new text, including any model loading.
     pub first_token_ms: Option<f32>,
@@ -657,7 +660,7 @@ impl Shared {
             }
             return Ok(p.clone());
         }
-        let plan = self.registry.plan(store.config())?;
+        let plan = self.registry.plan(store.config())?.with_tensors(|name| store.get(name).is_ok());
         let text = Text::load(&store, plan.vocab)?;
         info.prefixes.lock().unwrap().clear();
         let fingerprint = store.fingerprint().into();
@@ -1351,7 +1354,7 @@ impl Worker {
             room -= n;
         }
         share.retain(|s| s.1 > 0);
-        if Self::draft(m, &share, loops, config.shared_batch.min(config.batch))? {
+        if Self::draft(m, &share, loops, config)? {
             return Ok(());
         }
         let mut batch = vec![];
@@ -1419,13 +1422,17 @@ impl Worker {
         Ok(())
     }
 
-    /// Lets requests that are writing guess their next few tokens with fewer loops and checks all of them in one step.
+    /// Guesses the next few tokens of requests that are writing and checks all of them in one step.
     /// Returns false, having done nothing, if that isn't possible now or wouldn't be faster.
-    fn draft(m: &mut Model, share: &[(usize, usize)], loops: Option<usize>, room: usize) -> Result<bool> {
+    fn draft(m: &mut Model, share: &[(usize, usize)], loops: Option<usize>, config: &Config) -> Result<bool> {
+        let room = config.shared_batch.min(config.batch);
         let hot = m.hot.as_mut().unwrap();
         let ctx = hot.options().ctx;
-        let few = draft::loops(hot.plan()).filter(|&n| hot.options().guesses && loops.is_some_and(|l| l > n));
-        let Some(few) = few else { return Ok(false) };
+        let source = draft::source(hot.plan()).filter(|s| match s {
+            Source::Head => true,
+            Source::Loops(n) => loops.is_some_and(|l| l > *n),
+        });
+        let Some(source) = source.filter(|_| hot.options().guesses) else { return Ok(false) };
         let ready = |&(i, n): &(usize, usize)| {
             let a = &m.active[i];
             matches!(a.job.work, Work::Generate { .. }) && a.done >= a.prompt && a.done + n == a.job.tokens.len()
@@ -1436,14 +1443,14 @@ impl Worker {
         }
         let most = (iris_gpu::FEW.min(room) - pending) / share.len();
         let luck = share.iter().map(|s| m.active[s.0].luck).sum::<f32>() / share.len() as f32;
-        let count = m.pace.best(share.len(), pending, most, luck);
+        let count = if config.draft_always { most } else { m.pace.best(share.len(), pending, most, luck) };
         if count == 0 {
             return Ok(false);
         }
 
         // Guess, keeping to the format, whose state is taken back afterwards.
         let mut guesses: Vec<Vec<u32>> = vec![vec![]; share.len()];
-        let mut sent: Vec<usize> = vec![0; share.len()];
+        let mut fed: Vec<usize> = vec![0; share.len()];
         let mut live = vec![true; share.len()];
         let start = Instant::now();
         let mut rounds = 0;
@@ -1451,23 +1458,29 @@ impl Worker {
             let mut batch = vec![];
             for (j, &(i, n)) in share.iter().enumerate().filter(|(j, _)| live[*j]) {
                 let a = &m.active[i];
-                let first = if rounds == 0 { a.done } else { a.done + n + sent[j] };
-                let all = a.job.tokens[a.done..].iter().chain(&guesses[j]).copied();
-                let new: Vec<u32> = all.skip(first - a.done).collect();
-                let last = new.len() - 1;
-                batch.extend(new.iter().enumerate().map(|(k, &id)| Token {
-                    id,
+                let known: Vec<u32> = a.job.tokens[a.done..].iter().chain(&guesses[j]).copied().collect();
+                debug_assert_eq!(known.len(), n + guesses[j].len());
+                // Extra layers build on their own last answer, so they take one token at a time.
+                let upto = if source == Source::Head { fed[j] + 1 } else { known.len() };
+                batch.extend((fed[j]..upto).map(|k| Token {
+                    id: known[k],
                     seq: a.slot as u32,
-                    pos: (first + k) as u32,
-                    logits: k == last,
+                    pos: (a.done + k) as u32,
+                    logits: k + 1 == known.len(),
                 }));
-                sent[j] = guesses[j].len();
+                fed[j] = upto;
             }
-            hot.guess(&batch, Some(few), rounds > 0, &mut m.rows)?;
+            match source {
+                Source::Head => hot.guess_with_head(&batch, rounds > 0, &mut m.rows)?,
+                Source::Loops(n) => hot.guess(&batch, Some(n), rounds > 0, &mut m.rows)?,
+            }
             rounds += 1;
             let mut rows = m.rows.iter_mut();
             for (j, &(i, _)) in share.iter().enumerate().filter(|(j, _)| live[*j]).collect::<Vec<_>>() {
                 let a = &mut m.active[i];
+                if fed[j] < a.job.tokens.len() - a.done + guesses[j].len() {
+                    continue; // the format gave it more than one token to catch up on
+                }
                 let row = rows.next().context("a guess is missing")?;
                 let room = count.min(ctx - 1 - a.job.tokens.len());
                 let Work::Generate { matcher, sampler, .. } = &mut a.job.work else { unreachable!() };

@@ -70,7 +70,8 @@ pub struct TensorSpec {
     pub adjust: Adjust,
 }
 
-/// A change made to a vector's values when a model is converted.
+/// A change made to a vector's values when a model is converted from its original files. GGUF files already hold the
+/// changed values.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Adjust {
     Keep,
@@ -271,6 +272,12 @@ pub enum Op {
         x: Value,
         out: Value,
     },
+    /// The value `x` had for the token before, or zeros for the first.
+    Previous {
+        x: Value,
+        out: Value,
+        state: usize,
+    },
     /// Splits `x` into parts as wide as the result and adds them up.
     Merge {
         x: Value,
@@ -350,6 +357,8 @@ pub enum Op {
         state: usize,
         spec: Attention,
         index: Option<BlockIndex>,
+        /// Never attend to the first position: guessing heads have nothing to go on there.
+        skip_first: bool,
     },
     Unary {
         f: Unary,
@@ -391,6 +400,7 @@ impl Op {
             | Op::Spread { out, .. }
             | Op::Gate { out, .. }
             | Op::Merge { out, .. }
+            | Op::Previous { out, .. }
             | Op::Conv { out, .. }
             | Op::Slice { out, .. }
             | Op::DeltaNet { out, .. }
@@ -407,12 +417,25 @@ impl Op {
         }
     }
 
+    pub fn tensors(&self) -> Vec<Tensor> {
+        match *self {
+            Op::Embed { table, .. } => vec![table],
+            Op::Linear { w, .. } => vec![w],
+            Op::RmsNorm { scale, .. } => scale.into_iter().collect(),
+            Op::VectorOp { t, .. } => vec![t],
+            Op::Conv { kernel, .. } => vec![kernel],
+            Op::Moe { gate, up, down, .. } => vec![gate, up, down],
+            Op::Attention { index: Some(i), .. } => vec![i.scale],
+            _ => vec![],
+        }
+    }
+
     pub fn inputs(&self) -> Vec<Value> {
         match *self {
             Op::Embed { .. } | Op::Lookup { .. } => vec![],
             Op::GroupDot { a, b, .. } => vec![a, b],
             Op::Spread { gates, x, .. } => gates.into_iter().chain([x]).collect(),
-            Op::Merge { x, .. } => vec![x],
+            Op::Merge { x, .. } | Op::Previous { x, .. } => vec![x],
             Op::Gate { gates, x, .. } => vec![gates, x],
             Op::DeltaNet { q, k, v, beta, decay, .. } => vec![q, k, v, beta, decay],
             Op::Conv { x, .. }
@@ -474,6 +497,8 @@ pub enum StateKind {
     Conv { width: usize, reach: usize },
     /// A fixed amount of numbers rewritten at every token.
     Recurrent { size: usize },
+    /// A value of the last few tokens, for [`Op::Previous`].
+    Previous { width: usize },
 }
 
 /// Looped sections keep a separate copy for each pass.
@@ -481,6 +506,21 @@ pub enum StateKind {
 pub struct StateSpec {
     pub kind: StateKind,
     pub copies: usize,
+    /// Only needed for guessing.
+    pub head: bool,
+}
+
+/// Extra layers trained to guess the token after next, called multi-token prediction (MTP). For each token they get the
+/// model's state after the token before. They are used to write faster, and never change what is written.
+#[derive(Clone, Debug)]
+pub struct Head {
+    /// In [`Plan::ops`], after all sections.
+    pub ops: Range<usize>,
+    pub logits: Value,
+    /// What the next guess gets in place of the model's own state.
+    pub carry: Value,
+    /// Of its [`Op::Previous`].
+    pub state: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -498,9 +538,54 @@ pub struct Plan {
     /// Width of each shared buffer.
     pub slot_widths: Vec<usize>,
     pub logits: Value,
+    pub head: Option<Head>,
 }
 
 impl Plan {
+    /// What has to run of the guessing head after ordinary steps, so that its own state keeps up. For attention, only
+    /// keys and values are needed.
+    pub fn head_upkeep(&self) -> Vec<usize> {
+        let Some(head) = &self.head else { return vec![] };
+        let mut wanted = vec![false; self.widths.len()];
+        let mut out = vec![];
+        for i in head.ops.clone().rev() {
+            let op = &self.ops[i];
+            let inputs = match op {
+                Op::Attention { k, v, .. } if !wanted[op.out().0] => vec![*k, *v],
+                Op::Attention { .. } | Op::Previous { .. } | Op::Conv { .. } | Op::DeltaNet { .. } => op.inputs(),
+                _ if wanted[op.out().0] => op.inputs(),
+                _ => continue,
+            };
+            inputs.iter().for_each(|v| wanted[v.0] = true);
+            out.push(i);
+        }
+        out.reverse();
+        out
+    }
+
+    /// Drops the guessing head if any of its tensors is missing, which is common in files made by quantizing tools.
+    pub fn with_tensors(self, has: impl Fn(&str) -> bool) -> Plan {
+        let missing = |i: usize| self.only_for_head(i) && !has(&self.tensors[i].name);
+        if self.head.is_some() && (0..self.tensors.len()).any(missing) { self.without_head() } else { self }
+    }
+
+    /// The model itself. What belongs to the head was added last.
+    pub fn without_head(mut self) -> Plan {
+        let own = (0..self.tensors.len()).filter(|&i| !self.only_for_head(i)).max().map_or(0, |i| i + 1);
+        if let Some(head) = self.head.take() {
+            self.ops.truncate(head.ops.start);
+            self.states.retain(|s| !s.head);
+            self.tensors.truncate(own);
+        }
+        self
+    }
+
+    /// Whether only the guessing head uses a tensor.
+    pub fn only_for_head(&self, tensor: usize) -> bool {
+        let end = self.head.as_ref().map_or(self.ops.len(), |h| h.ops.start);
+        !self.ops[..end].iter().any(|op| op.tensors().iter().any(|t| t.0 == tensor))
+    }
+
     /// Whether a sequence can be cut back to an earlier token. With recurrent state it can only be
     /// continued from where it is.
     pub fn rewindable(&self) -> bool {
@@ -553,6 +638,9 @@ pub struct PlanBuilder {
     copies: usize,
     outputs: bool,
     error: Option<String>,
+    head: Option<Head>,
+    /// The guessing head is being built.
+    in_head: bool,
 }
 
 impl PlanBuilder {
@@ -568,6 +656,8 @@ impl PlanBuilder {
             start: 0,
             copies: 1,
             outputs: false,
+            head: None,
+            in_head: false,
             error: None,
         }
     }
@@ -674,7 +764,7 @@ impl PlanBuilder {
         self.check(ok, || format!("delta_net: inputs don't fit {spec:?}"));
         let state = self.states.len();
         let size = spec.value_heads * spec.key_dim * spec.value_dim;
-        self.states.push(StateSpec { kind: StateKind::Recurrent { size }, copies: self.copies });
+        self.state(StateKind::Recurrent { size });
         let out = self.value(vw);
         self.ops.push(Op::DeltaNet { q, k, v, beta, decay, out, state, spec });
         out
@@ -747,7 +837,7 @@ impl PlanBuilder {
         self.check(ok, || format!("sparse attention: inputs don't fit {index:?}"));
         index.scale = self.tensor(scale, TensorKind::Vector, 1, d);
         index.state = self.states.len();
-        self.states.push(StateSpec { kind: StateKind::Index { dim: d, block: index.block }, copies: self.copies });
+        self.state(StateKind::Index { dim: d, block: index.block });
         self.any_attention(q, k, v, spec, Some(index))
     }
 
@@ -763,12 +853,9 @@ impl PlanBuilder {
             && spec.head_dim.is_multiple_of(8);
         self.check(ok, || format!("attention: inputs don't fit {spec:?}"));
         let state = self.states.len();
-        self.states.push(StateSpec {
-            kind: StateKind::Attention { kv_heads: spec.kv_heads, head_dim: spec.head_dim },
-            copies: self.copies,
-        });
+        self.state(StateKind::Attention { kv_heads: spec.kv_heads, head_dim: spec.head_dim });
         let out = self.value(qw);
-        self.ops.push(Op::Attention { q, k, v, out, state, spec, index });
+        self.ops.push(Op::Attention { q, k, v, out, state, spec, index, skip_first: self.in_head });
         out
     }
 
@@ -843,7 +930,7 @@ impl PlanBuilder {
         self.check(w.is_multiple_of(4) && kernel > 1 && dilation > 0, || format!("{name}: bad convolution"));
         let state = self.states.len();
         let kind = StateKind::Conv { width: w, reach: (kernel - 1) * dilation };
-        self.states.push(StateSpec { kind, copies: self.copies });
+        self.state(kind);
         let kernel = self.tensor(name, TensorKind::Vector, w, kernel);
         let out = self.value(w);
         self.ops.push(Op::Conv { x, kernel, dilation, state, out });
@@ -907,6 +994,10 @@ impl PlanBuilder {
         out
     }
 
+    fn state(&mut self, kind: StateKind) {
+        self.states.push(StateSpec { kind, copies: self.copies, head: self.in_head });
+    }
+
     fn close_section(&mut self, loops: Loops) {
         if self.ops.len() > self.start {
             self.sections.push(Section { ops: self.start..self.ops.len(), loops });
@@ -942,6 +1033,35 @@ impl PlanBuilder {
         out
     }
 
+    /// Finishes a model that has a guessing head. `hidden` is the state of the model the head starts from. `head` gets
+    /// that state from after the token before, and embeds the current token itself. It returns its own state, for a
+    /// further guess, and its logits, for which it calls `outputs` too.
+    pub fn finish_with_head(
+        mut self,
+        logits: Value,
+        hidden: Value,
+        head: impl FnOnce(&mut Self, Value) -> (Value, Value),
+    ) -> Result<Plan> {
+        self.close_section(Loops::ONCE);
+        self.check(self.outputs, || "outputs was never called".into());
+        (self.outputs, self.in_head) = (false, true);
+        let state = self.states.len();
+        let width = self.width(hidden);
+        self.state(StateKind::Previous { width });
+        let previous = self.value(width);
+        self.ops.push(Op::Previous { x: hidden, out: previous, state });
+        let (carry, guess) = head(&mut self, previous);
+        let (w, wc, vocab) = (self.width(guess), self.width(carry), self.vocab);
+        self.check(w == vocab && wc == width, || {
+            format!("the head returns widths {wc} and {w}, not {width} and {vocab}")
+        });
+        // Kept to the end, where it is stored for the next guess.
+        let carry = self.unary(Unary::Copy, carry);
+        self.head = Some(Head { ops: self.start..self.ops.len(), logits: guess, carry, state });
+        self.start = self.ops.len();
+        self.finish(logits)
+    }
+
     pub fn finish(mut self, logits: Value) -> Result<Plan> {
         self.close_section(Loops::ONCE);
         let (outputs, w, vocab) = (self.outputs, self.width(logits), self.vocab);
@@ -950,7 +1070,8 @@ impl PlanBuilder {
         if let Some(e) = self.error {
             bail!("invalid plan: {e}");
         }
-        let (slots, slot_widths) = assign_slots(&self.ops, &self.sections, &self.widths, logits);
+        let kept: Vec<_> = [logits].into_iter().chain(self.head.iter().flat_map(|h| [h.logits, h.carry])).collect();
+        let (slots, slot_widths) = assign_slots(&self.ops, &self.sections, &self.widths, &kept);
         Ok(Plan {
             vocab: self.vocab,
             tensors: self.tensors,
@@ -962,12 +1083,13 @@ impl PlanBuilder {
             slots,
             slot_widths,
             logits,
+            head: self.head,
         })
     }
 }
 
 /// Lets values that are never needed at the same time share a buffer.
-fn assign_slots(ops: &[Op], sections: &[Section], widths: &[usize], logits: Value) -> (Vec<usize>, Vec<usize>) {
+fn assign_slots(ops: &[Op], sections: &[Section], widths: &[usize], kept: &[Value]) -> (Vec<usize>, Vec<usize>) {
     let mut first = vec![usize::MAX; widths.len()];
     let mut last = vec![0; widths.len()];
     for (i, op) in ops.iter().enumerate() {
@@ -988,7 +1110,7 @@ fn assign_slots(ops: &[Op], sections: &[Section], widths: &[usize], logits: Valu
             }
         }
     }
-    last[logits.0] = ops.len();
+    kept.iter().for_each(|v| last[v.0] = ops.len());
     let mut slots = vec![usize::MAX; widths.len()];
     let mut slot_widths: Vec<usize> = vec![];
     let mut free: Vec<usize> = vec![];
