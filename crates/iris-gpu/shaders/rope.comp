@@ -1,21 +1,24 @@
 #version 460
-// Rotary position embedding. The table holds (cos, sin) per position and pair, computed on the CPU
-// because GPU sin and cos are imprecise for large angles.
+// Rotary position embedding of the first `dims` values of each head; the rest pass through. The table
+// holds (cos, sin) per position and pair, computed on the CPU because GPU sin and cos are imprecise
+// for large angles.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 layout(local_size_x = 64) in;
-layout(push_constant) uniform P { uint width, stride, d; };
+layout(push_constant) uniform P { uint width, stride, d, dims; };
 layout(binding = 0) readonly buffer X { float x[]; };
 layout(binding = 1) readonly buffer R { vec2 table[]; };
 layout(binding = 2) readonly buffer T { Token tokens[]; };
 layout(binding = 3) writeonly buffer Y { float y[]; };
 
 void main() {
-    uint p = gl_GlobalInvocationID.x, n = gl_WorkGroupID.y, h = d / 2;
-    if (p >= width / 2) return;
-    uint i = n * stride + p / h * d + p % h;
-    vec2 r = table[tokens[n].pos * h + p % h];
-    float a = x[i], b = x[i + h];
-    y[i] = a * r.x - b * r.y;
-    y[i + h] = a * r.y + b * r.x;
+    uint j = gl_GlobalInvocationID.x, n = gl_WorkGroupID.y, h = dims / 2, c = j % d;
+    if (j >= width) return;
+    uint i = n * stride + j;
+    float v = x[i];
+    if (c < dims) {
+        vec2 r = table[tokens[n].pos * h + c % h];
+        v = c < h ? v * r.x - x[i + h] * r.y : x[i - h] * r.y + v * r.x;
+    }
+    y[i] = v;
 }

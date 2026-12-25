@@ -1,6 +1,10 @@
 //! Runs the whole engine on a tiny random model.
-use iris_runtime::{Config, Done, Engine, ErrorCode, Event, Level, Prompt, Reason, Registry, Request, Running, State};
-use iris_testkit::{EXAMPLE_ARCHITECTURE, ExampleDecoder, ExampleEngram, ExampleMoe, TempDir, tiny_model};
+use iris_runtime::{
+    Config, Done, Engine, ErrorCode, Event, Level, Precision, Prompt, Reason, Registry, Request, Running, State,
+};
+use iris_testkit::{
+    EXAMPLE_ARCHITECTURE, ExampleDecoder, ExampleEngram, ExampleHybrid, ExampleMoe, TempDir, tiny_model,
+};
 use serde_json::{Value, json};
 use std::{
     sync::mpsc::{Receiver, channel},
@@ -18,7 +22,7 @@ fn start(dir: &TempDir, change: impl FnOnce(&mut Config)) -> Engine {
         ctx: 512,
         batch: 64,
         shared_batch: 32,
-        exact: true,
+        precision: Precision::Precise,
         ..Default::default()
     };
     change(&mut c);
@@ -277,8 +281,9 @@ fn converts_hugging_face_folders() {
     let d = TempDir::new().unwrap();
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../iris-testkit/tests/fixtures");
     let all = registry().with("moe", ExampleMoe).with("engram", ExampleEngram).with("dense", ExampleDecoder);
+    let all = all.with("hybrid", ExampleHybrid);
     let q8 = iris_store::Format::Q8;
-    for name in ["dense", "moe", "engram"] {
+    for name in ["dense", "moe", "engram", "hybrid"] {
         let src = d.0.join(name);
         std::fs::create_dir(&src).unwrap();
         let reference = std::fs::read(fixtures.join(format!("{name}.json"))).unwrap();
@@ -297,18 +302,37 @@ fn converts_hugging_face_folders() {
         cache: d.0.join("cache"),
         ctx: 512,
         batch: 64,
-        exact: true,
+        precision: Precision::Precise,
         ..Default::default()
     };
     let e = Engine::start(None, all, c).unwrap();
-    for name in ["dense", "moe", "engram"] {
+    for name in ["dense", "moe", "engram", "hybrid"] {
         let ask = json!({ "model": name, "format": { "regex": "[a-z ]{400}" } });
         // Long enough to need several steps, then again from the cache.
         let prompt = "The old mine creaked at night. ".repeat(8);
         let (a, _) = run(&e, request(&prompt, 12, ask.clone()));
-        let (b, done) = run(&e, request(&prompt, 12, ask));
+        let (b, done) = run(&e, request(&prompt, 12, ask.clone()));
         assert_eq!((a.len(), &a), (12, &b), "{name}");
-        assert_eq!(done.cached_tokens, prompt.len() - 1);
+        if name != "hybrid" {
+            assert_eq!(done.cached_tokens, prompt.len() - 1);
+            continue;
+        }
+        // Linear attention can't be rewound, so only continuing from the end is free, and it must give
+        // the same text as starting over.
+        assert_eq!(done.cached_tokens, 0);
+        let more = format!("{prompt}{a} And then?");
+        let (c, done) = run(&e, request(&more, 12, ask.clone()));
+        assert_eq!(done.cached_tokens, prompt.len() + 11);
+        e.unload(name).unwrap();
+        let (again, done) = run(&e, request(&more, 12, ask.clone()));
+        assert_eq!((c, done.cached_tokens), (again.clone(), 0));
+        // The same through a baked prompt.
+        let (tx, rx) = channel();
+        let _r = e.bake(name, "mine", &Prompt::Prompt(prompt.clone()), None, move |v| _ = tx.send(v)).unwrap();
+        wait(&rx).unwrap();
+        e.unload(name).unwrap();
+        let (f, done) = run(&e, request(&more, 12, ask));
+        assert_eq!((f, done.cached_tokens), (again, prompt.len()));
     }
     let none = iris_runtime::convert(&Registry::new(), &d.0.join("dense"), &d.0.join("x.iris"), q8, |_, _| {});
     let none = format!("{:#}", none.unwrap_err());

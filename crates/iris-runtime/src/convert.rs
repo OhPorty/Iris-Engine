@@ -71,10 +71,11 @@ pub fn convert(
             progress(i + 1, list.len());
             continue;
         }
-        let values = match plan.tensors[i].stack {
+        let mut values = match plan.tensors[i].stack {
             Some((count, each)) => weights.read_stack(name, count, each, *cols)?,
             None => weights.read_f32(name)?,
         };
+        plan.tensors[i].adjust.apply(&mut values);
         let data = quantize(&values, *rows, *cols, *format).with_context(|| name.clone())?;
         w.write(&data)?;
         progress(i + 1, list.len());

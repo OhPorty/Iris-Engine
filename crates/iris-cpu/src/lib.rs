@@ -1,7 +1,18 @@
 //! Reference backend: plain loops, 32-bit floats, one buffer per value. Used to check the GPU.
 use anyhow::{Result, ensure};
-use iris_model::{Attention, Binary, Moe, Op, Plan, Score, TensorKind, Token, Unary};
+use half::f16;
+use iris_model::{Attention, Binary, DeltaNet, Moe, Op, Plan, Score, StateKind, TensorKind, Token, Unary};
 use iris_store::{Format, Store, dequantize};
+
+/// Imitates the GPU's rounding, to tell its effect apart from mistakes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Round {
+    None,
+    /// Precise mode: matrix inputs, keys and values in 16 bits.
+    Half,
+    /// Fast mode: matrix inputs in 8 bits, keys and values in 16.
+    Fast,
+}
 
 pub struct CpuModel {
     plan: Plan,
@@ -11,6 +22,7 @@ pub struct CpuModel {
     kv: Vec<Vec<(Vec<f32>, Vec<f32>)>>,
     /// Token ids by sequence, for lookup tables.
     history: Vec<Vec<u32>>,
+    pub round: Round,
 }
 
 impl CpuModel {
@@ -31,16 +43,25 @@ impl CpuModel {
             .states
             .iter()
             .map(|s| {
-                let n = seqs * ctx * s.kv_heads * s.head_dim;
-                (0..s.copies).map(|_| (vec![0.0; n], vec![0.0; n])).collect()
+                let (k, v) = match s.kind {
+                    StateKind::Attention { kv_heads, head_dim } => {
+                        let n = seqs * ctx * kv_heads * head_dim;
+                        (n, n)
+                    }
+                    StateKind::Conv { width, .. } => (seqs * ctx * width, 0),
+                    StateKind::Recurrent { size } => (seqs * size, 0),
+                };
+                (0..s.copies).map(|_| (vec![0.0; k], vec![0.0; v])).collect()
             })
             .collect();
-        Ok(CpuModel { plan, tensors, ctx, kv, history: vec![vec![0; ctx]; seqs] })
+        Ok(CpuModel { plan, tensors, ctx, kv, history: vec![vec![0; ctx]; seqs], round: Round::None })
     }
 
     /// Processes a batch and returns logits for each token that asked for them, in order.
     pub fn forward(&mut self, batch: &[Token], loops: Option<usize>) -> Result<Vec<Vec<f32>>> {
-        let CpuModel { plan, tensors, ctx, kv, history } = self;
+        let CpuModel { plan, tensors, ctx, kv, history, round } = self;
+        let round = *round;
+        let exact = plan.exact_outputs();
         for t in batch {
             history[t.seq as usize][t.pos as usize] = t.id;
         }
@@ -90,9 +111,17 @@ impl CpuModel {
                             let w = plan.tensors[table.0].cols;
                             batch.iter().flat_map(|t| tensors[table.0][t.id as usize * w..][..w].to_vec()).collect()
                         }
-                        Op::Linear { x, w, .. } => {
+                        Op::Linear { x, w, out } => {
                             let t = &plan.tensors[w.0];
-                            vals[x.0]
+                            // A single token goes through a kernel that doesn't round.
+                            let several = vals[x.0].len() > t.cols;
+                            let how = match round {
+                                _ if !several => Round::None,
+                                Round::Fast if exact.contains(out) => Round::Half,
+                                r => r,
+                            };
+                            let input = rounded(&vals[x.0], how);
+                            input
                                 .chunks_exact(t.cols)
                                 .flat_map(|x| {
                                     let row = |r: &[f32]| r.iter().zip(x).map(|(a, b)| a * b).sum::<f32>();
@@ -108,7 +137,9 @@ impl CpuModel {
                                     let k = 1.0 / (ms + eps).sqrt();
                                     g.iter_mut().for_each(|v| *v *= k);
                                 }
-                                row.iter_mut().zip(tensors[scale.0].iter().cycle()).for_each(|(v, s)| *v *= s);
+                                if let Some(scale) = scale {
+                                    row.iter_mut().zip(tensors[scale.0].iter().cycle()).for_each(|(v, s)| *v *= s);
+                                }
                             }
                             y
                         }
@@ -119,11 +150,11 @@ impl CpuModel {
                             let parts = [step(*gate), step(*up), step(*down)];
                             let rows = vals[x.0].chunks_exact(plan.widths[x.0]);
                             rows.zip(vals[scores.0].chunks_exact(spec.experts))
-                                .flat_map(|(x, s)| moe(x, s, parts, spec))
+                                .flat_map(|(x, s)| moe(x, s, parts, spec, round))
                                 .collect()
                         }
-                        Op::Rope { x, head_dim, theta, .. } => {
-                            let (mut y, w, half) = (vals[x.0].clone(), plan.widths[x.0], head_dim / 2);
+                        Op::Rope { x, head_dim, dims, theta, .. } => {
+                            let (mut y, w, half) = (vals[x.0].clone(), plan.widths[x.0], dims / 2);
                             for (row, t) in y.chunks_exact_mut(w).zip(batch) {
                                 for head in row.chunks_exact_mut(*head_dim) {
                                     for i in 0..half {
@@ -136,8 +167,19 @@ impl CpuModel {
                             }
                             y
                         }
+                        Op::Slice { x, group, start, len, .. } => {
+                            vals[x.0].chunks_exact(*group).flat_map(|g| g[*start..][..*len].to_vec()).collect()
+                        }
+                        Op::DeltaNet { q, k, v, beta, decay, state, spec, .. } => {
+                            let inputs = [q, k, v, beta, decay].map(|x| vals[x.0].as_slice());
+                            delta_net(batch, inputs, &mut kv[*state][pass].0, spec)
+                        }
                         Op::Attention { q, k, v, state, spec, .. } => {
-                            attention(batch, *ctx, &vals[q.0], &vals[k.0], &vals[v.0], &mut kv[*state][pass], spec)
+                            let (k, v) = (&vals[k.0], &vals[v.0]);
+                            // The GPU's cache holds 16-bit values.
+                            let cached = if round == Round::None { Round::None } else { Round::Half };
+                            let (k, v) = (rounded(k, cached), rounded(v, cached));
+                            attention(batch, *ctx, &vals[q.0], &k, &v, &mut kv[*state][pass], spec)
                         }
                         Op::Unary { f, x, .. } => vals[x.0].iter().map(|&v| unary(*f, v)).collect(),
                         Op::Binary { f, a, b, .. } => {
@@ -162,8 +204,33 @@ impl CpuModel {
     }
 }
 
+fn delta_net(batch: &[Token], [q, k, v, beta, decay]: [&[f32]; 5], state: &mut [f32], s: &DeltaNet) -> Vec<f32> {
+    let (dk, dv) = (s.key_dim, s.value_dim);
+    let mut out = vec![0.0; v.len()];
+    for (n, t) in batch.iter().enumerate() {
+        for h in 0..s.value_heads {
+            // One dk x dv matrix, column by column.
+            let m = &mut state[(t.seq as usize * s.value_heads + h) * dk * dv..][..dk * dv];
+            if t.pos == 0 {
+                m.fill(0.0);
+            }
+            let kh = (n * s.key_heads + h * s.key_heads / s.value_heads) * dk;
+            let (q, k, i) = (&q[kh..][..dk], &k[kh..][..dk], n * s.value_heads + h);
+            for (c, column) in m.chunks_exact_mut(dk).enumerate() {
+                column.iter_mut().for_each(|x| *x *= decay[i].exp());
+                let known: f32 = column.iter().zip(k).map(|(a, b)| a * b).sum();
+                let delta = (v[i * dv + c] - known) * beta[i];
+                column.iter_mut().zip(k).for_each(|(x, k)| *x += k * delta);
+                out[i * dv + c] = column.iter().zip(q).map(|(a, b)| a * b).sum();
+            }
+        }
+    }
+    out
+}
+
 /// `parts` are the stacked gate, up and down matrices, each with the distance between experts.
-fn moe(x: &[f32], scores: &[f32], parts: [(&[f32], usize); 3], spec: &Moe) -> Vec<f32> {
+fn moe(x: &[f32], scores: &[f32], parts: [(&[f32], usize); 3], spec: &Moe, round: Round) -> Vec<f32> {
+    let x = &rounded(x, round)[..];
     let mut order: Vec<usize> = (0..spec.experts).collect();
     order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a])); // stable, so ties go to the lower number
     let top = scores[order[0]];
@@ -182,7 +249,7 @@ fn moe(x: &[f32], scores: &[f32], parts: [(&[f32], usize); 3], spec: &Moe) -> Ve
     for &e in chosen {
         let (g, u) = (times(parts[0], e, spec.hidden, x), times(parts[1], e, spec.hidden, x));
         let h: Vec<f32> = g.iter().zip(&u).map(|(g, u)| unary(spec.f, *g) * u).collect();
-        let y = times(parts[2], e, x.len(), &h);
+        let y = times(parts[2], e, x.len(), &rounded(&h, round));
         out.iter_mut().zip(&y).for_each(|(o, y)| *o += y * weight(e) / total);
     }
     out
@@ -223,6 +290,22 @@ fn attention(
     out
 }
 
+/// 8-bit rounding uses one 16-bit scale for every 32 values, as shaders/quantize.comp does.
+fn rounded(x: &[f32], how: Round) -> Vec<f32> {
+    match how {
+        Round::None => return x.to_vec(),
+        Round::Half => return x.iter().map(|&v| f16::from_f32(v).to_f32()).collect(),
+        Round::Fast => {}
+    }
+    x.chunks(32)
+        .flat_map(|g| {
+            let top = g.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let (inv, step) = (if top > 0.0 { 127.0 / top } else { 0.0 }, f16::from_f32(top / 127.0).to_f32());
+            g.iter().map(move |v| (v * inv).round().clamp(-127.0, 127.0) * step)
+        })
+        .collect()
+}
+
 fn binary(f: Binary, a: f32, b: f32) -> f32 {
     match f {
         Binary::Add => a + b,
@@ -239,6 +322,8 @@ fn unary(f: Unary, x: f32) -> f32 {
         Unary::Relu => x.max(0.0),
         Unary::Sigmoid => 1.0 / (1.0 + (-x).exp()),
         Unary::Tanh => x.tanh(),
+        Unary::Softplus if x > 30.0 => x,
+        Unary::Softplus => x.exp().ln_1p(),
         Unary::SignedSqrt if x == 0.0 => 0.0,
         Unary::SignedSqrt => x.abs().max(1e-6).sqrt().copysign(x),
     }

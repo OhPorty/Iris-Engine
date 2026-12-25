@@ -19,5 +19,22 @@ struct Token {
     uint seq;
     uint pos;
     uint row; // row in the output, or NONE
+    uint first; // where this sequence's tokens start in the batch
+    uint count; // and how many there are
+    uint pad0, pad1;
 };
 const uint NONE = 0xFFFFFFFFu;
+
+// GPUs may truncate when converting to f16, and compilers see through attempts to correct it afterwards.
+// This rounds to the nearest value on the bits. Values too small for a normal f16 don't matter here.
+// `v` must not be negative.
+float16_t nearest(float v) {
+    uint b = floatBitsToUint(v);
+    if (b < 0x38800000u || b >= 0x477FF000u) return float16_t(v);
+    uint h = (b - 0x38000000u) >> 13, rest = b & 0x1FFFu;
+    h += uint(rest > 0x1000u || (rest == 0x1000u && (h & 1u) == 1u));
+    return uint16BitsToHalf(uint16_t(h));
+}
+f16vec4 nearest4(vec4 v) {
+    return f16vec4(nearest(abs(v.x)), nearest(abs(v.y)), nearest(abs(v.z)), nearest(abs(v.w))) * f16vec4(sign(v));
+}

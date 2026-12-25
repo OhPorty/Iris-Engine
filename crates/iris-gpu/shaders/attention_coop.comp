@@ -36,7 +36,10 @@ void main() {
     uint c0 = ((base + t.seq) * kv_heads + h * kv_heads / heads) * ctx * D;
     uint q0 = n * stride + h * D;
 
-    for (uint a = id; a < 16 * D; a += 32) in16[a] = float16_t(q[q0 + a / D * stride + a % D]);
+    for (uint a = id; a < 16 * D; a += 32) {
+        float v = q[q0 + a / D * stride + a % D];
+        in16[a] = nearest(abs(v)) * float16_t(sign(v));
+    }
     barrier();
     MA qa[J];
     ACC o[J];

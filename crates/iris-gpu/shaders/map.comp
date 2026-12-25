@@ -28,6 +28,7 @@ void main() {
     else if (F == 8) r = 1.0 / (1.0 + exp(clamp(-x, -80.0, 80.0)));
     else if (F == 9) r = tanh(clamp(x, -20.0, 20.0));
     else if (F == 10) r = sign(x) * sqrt(max(abs(x), 1e-6));
+    else if (F == 11) r = mix(log(1.0 + exp(min(x, 30.0))), x, greaterThan(x, vec4(30.0)));
     else {
         vec4 z = b[n * bstride / 4 + i];
         r = F == 6 ? x + z : x * z;

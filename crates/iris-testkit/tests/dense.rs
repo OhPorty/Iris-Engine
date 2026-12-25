@@ -1,9 +1,12 @@
-use iris_cpu::CpuModel;
+use iris_cpu::{CpuModel, Round};
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
-use iris_model::{Adapter, Attention, Loops, Moe, Plan, PlanBuilder, Score, TensorKind, Token, Unary, blocks};
+use iris_model::{
+    Adapter, Attention, DeltaNet, Loops, Moe, Plan, PlanBuilder, Score, TensorKind, Token, Unary, blocks,
+};
 use iris_store::{Format, SafeTensors, Store, Writer, quantize};
 use iris_testkit::{
-    ExampleDecoder, ExampleEngram, ExampleMoe, NgramPicker, Report, conformance, difference, on_gpu, random_weights,
+    EXACT_LIMIT, ExampleDecoder, ExampleEngram, ExampleHybrid, ExampleMoe, FAST_LIMIT, NgramPicker, Report,
+    conformance, difference, on_gpu, random_weights,
 };
 use serde_json::Value as Json;
 use std::{path::PathBuf, sync::Arc};
@@ -45,11 +48,13 @@ fn check_reference(name: &str, adapter: &dyn Adapter) {
     let list: Vec<_> = plan.tensors.iter().map(|t| (t.name.clone(), format(t.kind), t.rows, t.cols)).collect();
     let mut w = Writer::create(&file.0, want["config"].clone(), &list, &[]).unwrap();
     for t in &plan.tensors {
-        let values = match t.stack {
+        let mut values = match t.stack {
             Some((count, rows)) => src.read_stack(&t.name, count, rows, t.cols),
             None => src.read_f32(&t.name),
-        };
-        w.write(&quantize(&values.unwrap(), t.rows, t.cols, format(t.kind)).unwrap()).unwrap();
+        }
+        .unwrap();
+        t.adjust.apply(&mut values);
+        w.write(&quantize(&values, t.rows, t.cols, format(t.kind)).unwrap()).unwrap();
     }
     w.finish().unwrap();
     let store = Store::open(&file.0).unwrap();
@@ -62,17 +67,28 @@ fn check_reference(name: &str, adapter: &dyn Adapter) {
     let d = difference(&logits, &cpu.forward(&batch, None).unwrap());
     println!("{name} CPU: {d:.1e}");
     assert!(d < 1e-4, "CPU differs from the reference by {d}");
+    // Fast mode has to match the same rounding done on the CPU.
+    let effect = |round| {
+        let mut cpu = CpuModel::load(plan.clone(), &store, 1, 64).unwrap();
+        cpu.round = round;
+        let out = cpu.forward(&batch, None).unwrap();
+        let d = difference(&logits, &out);
+        (out, d)
+    };
+    let ((_, half), (rounded, fast_effect)) = (effect(Round::Half), effect(Round::Fast));
+    println!("{name}: rounding alone changes the worst logit by {half:.1e} (precise), {fast_effect:.1e} (fast)");
     for gpu in gpus() {
-        for (precision, limit) in [(Precision::Exact, 0.005), (Precision::Fast, 0.1)] {
+        let rounds = gpu.caps.int8_depth.is_some() || gpu.caps.int8_dot;
+        let fast = if rounds { &rounded } else { &logits };
+        for (precision, want, limit) in [
+            (Precision::Precise, &logits, EXACT_LIMIT.max(3.0 * half)),
+            (Precision::Fast, fast, FAST_LIMIT.max(fast_effect)),
+        ] {
             let o = Options { seqs: 1, ctx: 64, batch: 64, precision, ..Default::default() };
             let mut m = GpuModel::load(&gpu, plan.clone(), &store, o).unwrap();
-            let got = m.forward(&batch, None).unwrap();
-            let mut rows: Vec<_> = (0..40).map(|i| difference(&logits[i..=i], &got[i..=i])).collect();
-            rows.sort_by(f32::total_cmp);
-            // Random routers have near ties, so rounded inputs send a few tokens to other experts.
-            let d = if precision == Precision::Fast && name == "moe" { rows[31] } else { rows[39] };
-            println!("{name} {} {precision:?}: {d:.1e}, worst {:.1e}", gpu.caps.name, rows[39]);
-            assert!(d < limit, "{} {precision:?} differs from the reference by {d}", gpu.caps.name);
+            let d = difference(want, &m.forward(&batch, None).unwrap());
+            println!("{name} {} {precision:?}: {d:.1e}", gpu.caps.name);
+            assert!(d < limit, "{} {precision:?} is off by {d}", gpu.caps.name);
         }
     }
 }
@@ -88,6 +104,36 @@ fn dense_matches_hugging_face() {
 fn moe_matches_hugging_face() {
     on_gpu(|| {
         check_reference("moe", &ExampleMoe);
+    })
+}
+
+#[test]
+fn hybrid_matches_hugging_face() {
+    on_gpu(|| check_reference("hybrid", &ExampleHybrid))
+}
+
+/// Head sizes as in published models and ones that don't fill a workgroup, also inside a loop.
+#[test]
+fn linear_attention_agrees() {
+    on_gpu(|| {
+        for (key_dim, value_dim, loops) in [(128, 128, None), (20, 88, Some(2))] {
+            let mut b = PlanBuilder::new(200);
+            let x = b.embed("embed", 96);
+            let spec = DeltaNet { key_heads: 2, value_heads: 4, key_dim, value_dim };
+            let body = |b: &mut PlanBuilder, x| {
+                let h = b.rms_norm(x, "norm", 1e-6);
+                let h = blocks::gated_delta_net(b, h, "mixer", spec, 4, 1e-6);
+                let x = b.add(x, h);
+                b.rms_norm(x, "out_norm", 1e-6)
+            };
+            let x = match loops {
+                Some(_) => b.repeat(Loops { min: 1, max: 3, default: 1 }, x, body),
+                None => body(&mut b, x),
+            };
+            let x = b.outputs(x);
+            let logits = b.linear(x, "embed", 200);
+            check("linear", &b.finish(logits).unwrap(), loops);
+        }
     })
 }
 
@@ -147,6 +193,58 @@ fn experts_agree() {
     })
 }
 
+/// One rounded layer at a time leaves nothing to amplify a difference, so the GPU has to do exactly what
+/// the CPU does.
+#[test]
+fn fast_kernels_are_exact() {
+    on_gpu(|| {
+        for format in [Format::Q8, Format::Q4] {
+            for experts in [0, 10] {
+                let mut b = PlanBuilder::new(200);
+                let x = b.embed("embed", 96);
+                let x = b.rms_norm(x, "norm", 1e-6);
+                let x = if experts > 0 {
+                    let score = Score::Softmax;
+                    let spec = Moe { experts, top_k: 2, hidden: 160, f: Unary::Gelu, score, normalize: true };
+                    blocks::moe(&mut b, x, "moe", spec)
+                } else {
+                    blocks::gated_ffn(&mut b, x, "ffn", 160, Unary::Gelu)
+                };
+                let logits = b.outputs(x);
+                let logits = b.linear(logits, "head", 200);
+                let plan = b.finish(logits).unwrap();
+                let file = Temp::new("fast");
+                random_weights(&plan, &file.0, format, 5).unwrap();
+                let store = Store::open(&file.0).unwrap();
+                for gpu in gpus().into_iter().filter(|g| g.caps.int8_depth.is_some() || g.caps.int8_dot) {
+                    for len in [2, 16, 17, 33, 64] {
+                        let batch = iris_testkit::prompt(&mut iris_testkit::Rng(77), 200, 0, len);
+                        let mut cpu = CpuModel::load(plan.clone(), &store, 1, 64).unwrap();
+                        cpu.round = Round::Fast;
+                        let want = cpu.forward(&batch, None).unwrap();
+                        for matrix_hardware in [true, false] {
+                            let o = Options { ctx: 64, batch: 64, matrix_hardware, ..Default::default() };
+                            let got =
+                                GpuModel::load(&gpu, plan.clone(), &store, o).unwrap().forward(&batch, None).unwrap();
+                            // A value halfway between two integers may still go either way, in a rare row.
+                            let mut rows: Vec<_> =
+                                want.iter().zip(&got).map(|(a, b)| difference(&[a.clone()], &[b.clone()])).collect();
+                            rows.sort_by(f32::total_cmp);
+                            let (typical, worst) = (rows[len * 3 / 4], rows[len - 1]);
+                            println!(
+                                "fast {format:?} experts {experts} len {len} matrix {matrix_hardware}: {typical:.1e} {worst:.1e}"
+                            );
+                            // Without matrix hardware the router is computed more precisely than the CPU imitates.
+                            let limit = if experts > 0 && !matrix_hardware { 0.01 } else { 1e-4 };
+                            assert!(typical < limit && worst < 0.02, "{typical} {worst}");
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 fn check(name: &str, plan: &Plan, loops: Option<usize>) {
     for format in [Format::Q8, Format::Q4] {
         let file = Temp::new(&format!("{name}-{format:?}-{loops:?}"));
@@ -178,6 +276,8 @@ fn everything(loops: Option<Loops>) -> Plan {
                 theta: 1e4,
                 qkv_bias: i % 2 == 1,
                 qk_norm: (i > 1).then_some(1e-6),
+                rotary_dims: (i == 2).then_some(12),
+                gated: i == 0,
             };
             let h = blocks::rotary_attention(b, h, &format!("{i}.attn"), &a);
             let h = b.mul_vector(h, &format!("{i}.scale"));
@@ -218,14 +318,7 @@ fn looped_models_agree() {
 fn looping_equals_unrolling() {
     on_gpu(|| {
         let layer = |b: &mut PlanBuilder, x| {
-            let a = blocks::RotaryAttention {
-                heads: 2,
-                kv_heads: 1,
-                head_dim: 16,
-                theta: 1e4,
-                qkv_bias: false,
-                qk_norm: None,
-            };
+            let a = blocks::RotaryAttention { heads: 2, kv_heads: 1, head_dim: 16, theta: 1e4, ..Default::default() };
             let h = blocks::rotary_attention(b, x, "attn", &a);
             let y = b.add(x, h);
             b.rms_norm(y, "norm", 1e-6)

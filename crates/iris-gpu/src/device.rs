@@ -4,7 +4,7 @@ use ash::{khr, vk};
 use std::sync::{Arc, Mutex};
 
 /// Storage buffers a shader can bind.
-pub const BINDINGS: usize = 6;
+pub const BINDINGS: usize = 8;
 const PUSH_BYTES: u32 = 64;
 const AMD: u32 = 0x1002;
 

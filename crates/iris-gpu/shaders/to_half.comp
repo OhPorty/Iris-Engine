@@ -1,0 +1,15 @@
+#version 460
+// Converts layer inputs to f16 for matmul_half, in panel order (see common.glsl).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint K, stride; };
+layout(binding = 0) readonly buffer X { vec4 x[]; };
+layout(binding = 1) writeonly buffer Y { f16vec4 y[]; };
+
+void main() {
+    uint g = gl_GlobalInvocationID.x, n = gl_WorkGroupID.y;
+    if (g >= K / 32) return;
+    uint at = n * stride / 4 + g * 8, to = GROUP(n, g) * 8;
+    [[unroll]] for (uint i = 0; i < 8; i++) y[to + i] = nearest4(clamp(x[at + i], -65504.0, 65504.0));
+}

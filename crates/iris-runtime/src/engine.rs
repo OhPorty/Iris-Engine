@@ -5,7 +5,7 @@ use crate::{
     text::{Format, Message, Text},
 };
 use anyhow::{Context, Result, anyhow, ensure};
-use iris_gpu::{Gpu, GpuModel, Options, Precision};
+use iris_gpu::{Gpu, GpuModel, Options};
 use iris_model::{Plan, Token};
 use iris_store::Store;
 use llguidance::Matcher;
@@ -24,6 +24,14 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Precision {
+    Auto,
+    Fast,
+    Precise,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -50,8 +58,9 @@ pub struct Config {
     pub keep_warm: bool,
     /// Megabytes of system memory for recently used rows of each on-disk lookup table.
     pub table_cache_mb: usize,
-    /// Keep layer inputs in floating point. Slower prompts, no rounding.
-    pub exact: bool,
+    /// "auto", "fast" (8-bit layer inputs) or "precise" (16-bit; prompts are slower). Automatic means
+    /// precise for models with linear attention and fast for the rest.
+    pub precision: Precision,
 }
 
 impl Default for Config {
@@ -68,7 +77,7 @@ impl Default for Config {
             warm_idle: 600.0,
             keep_warm: true,
             table_cache_mb: 64,
-            exact: false,
+            precision: Precision::Auto,
         }
     }
 }
@@ -981,7 +990,11 @@ impl Worker {
                 if level == Level::Warm {
                     return Ok(None);
                 }
-                let precision = if c.exact { Precision::Exact } else { Precision::Fast };
+                let precision = match c.precision {
+                    Precision::Auto => iris_gpu::Precision::Auto,
+                    Precision::Fast => iris_gpu::Precision::Fast,
+                    Precision::Precise => iris_gpu::Precision::Precise,
+                };
                 let opt = Options {
                     seqs: c.seqs,
                     ctx: c.ctx,
@@ -1113,7 +1126,13 @@ impl Worker {
             let job = m.queue.remove(0);
             // At least one token must be processed to get logits.
             let most = job.tokens.len() - matches!(job.work, Work::Generate { .. }) as usize;
-            let common = |t: &[u32]| t.iter().zip(&job.tokens[..most]).take_while(|(a, b)| a == b).count();
+            // How much of a cached sequence this prompt can use. State that can't be rewound is only good
+            // if the prompt continues from its very end.
+            let rewindable = m.hot.as_ref().unwrap().plan().rewindable();
+            let common = |t: &[u32]| {
+                let n = t.iter().zip(&job.tokens[..most]).take_while(|(a, b)| a == b).count();
+                if rewindable || n == t.len() { n } else { 0 }
+            };
             let mut best = (0, None); // (length, slot)
             for (i, s) in m.slots.iter().enumerate().filter(|(_, s)| s.loops == job.loops) {
                 let n = match m.active.iter().find(|a| a.slot == i) {

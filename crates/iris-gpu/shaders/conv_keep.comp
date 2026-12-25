@@ -1,0 +1,23 @@
+#version 460
+// Stores a convolution's inputs for later steps, skipping any this same batch would overwrite.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#ifdef WIDE
+#define CACHED vec4
+#define STORED(v) v
+#else
+#define CACHED f16vec4
+#define STORED(v) nearest4(v)
+#endif
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint width, stride, keep, base; };
+layout(binding = 0) readonly buffer X { vec4 x[]; };
+layout(binding = 1) readonly buffer T { Token tokens[]; };
+layout(binding = 2) writeonly buffer C { CACHED cache[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x, n = gl_WorkGroupID.y;
+    Token t = tokens[n];
+    if (i >= width / 4 || n + keep < t.first + t.count) return;
+    cache[((base + t.seq) * keep + t.pos % keep) * (width / 4) + i] = STORED(x[n * stride / 4 + i]);
+}

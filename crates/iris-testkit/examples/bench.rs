@@ -1,9 +1,10 @@
 //! Measures whole-model speed with random weights: `cargo run --release --example bench [q4|q8]`.
 //! The model is a plain 32-layer decoder with about 1.65 billion parameters, or with `moe`, 16 layers
-//! of 32 experts, 4 per token, with about 3.6 billion.
+//! of 32 experts, 4 per token, with about 3.6 billion. `hybrid`
+//! has 16 layers, three in four with linear attention; `engram` adds an 8.7 GB table on disk.
 use anyhow::Result;
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
-use iris_model::{Moe, PlanBuilder, Score, Token, Unary, blocks};
+use iris_model::{DeltaNet, Moe, PlanBuilder, Score, Token, Unary, blocks};
 use iris_store::{Format, Store};
 use iris_testkit::NgramPicker;
 use std::time::Instant;
@@ -11,15 +12,19 @@ use std::time::Instant;
 /// An 8.7 GB table.
 const TABLE_ROWS: usize = 64_000_000;
 
+fn flag(name: &str) -> bool {
+    std::env::args().any(|a| a == name)
+}
+
 fn main() -> Result<()> {
-    let q4 = std::env::args().any(|a| a == "q4");
+    let q4 = flag("q4");
     let mut b = PlanBuilder::new(65536);
     let mut x = b.embed("embed", 2048);
-    let a =
-        blocks::RotaryAttention { heads: 32, kv_heads: 8, head_dim: 64, theta: 1e6, qkv_bias: false, qk_norm: None };
-    let engram = std::env::args().any(|a| a == "engram");
-    let moe = std::env::args().any(|a| a == "moe");
-    for i in 0..if moe { 16 } else { 32 } {
+    let a = blocks::RotaryAttention { heads: 32, kv_heads: 8, head_dim: 64, theta: 1e6, ..Default::default() };
+    let engram = flag("engram");
+    let hybrid = flag("hybrid");
+    let moe = flag("moe");
+    for i in 0..if moe || hybrid { 16 } else { 32 } {
         if engram && i == 2 {
             // Sized like published models: 16 rows of 128 values per token, read by the third layer.
             let sizes = vec![TABLE_ROWS as i64 / 16 - 1; 16];
@@ -29,7 +34,12 @@ fn main() -> Result<()> {
             x = b.add(x, y);
         }
         let h = b.rms_norm(x, &format!("{i}.n1"), 1e-5);
-        let h = blocks::rotary_attention(&mut b, h, &format!("{i}.attn"), &a);
+        let h = if hybrid && i % 4 != 3 {
+            let spec = DeltaNet { key_heads: 16, value_heads: 32, key_dim: 128, value_dim: 128 };
+            blocks::gated_delta_net(&mut b, h, &format!("{i}.linear"), spec, 4, 1e-5)
+        } else {
+            blocks::rotary_attention(&mut b, h, &format!("{i}.attn"), &a)
+        };
         x = b.add(x, h);
         let h = b.rms_norm(x, &format!("{i}.n2"), 1e-5);
         let h = if moe {
@@ -54,6 +64,8 @@ fn main() -> Result<()> {
             "moe-"
         } else if engram {
             "engram-"
+        } else if hybrid {
+            "hybrid-"
         } else {
             ""
         }
@@ -67,7 +79,13 @@ fn main() -> Result<()> {
     println!("{}: {:.2}B parameters, {format:?}, {:.2} GB", gpu.caps.name, params as f64 / 1e9, size / 1e9);
     let store = Store::open(&path)?;
     let start = Instant::now();
-    let opt = Options { seqs: 16, ctx: 2816, batch: 256, precision: Precision::Fast, ..Default::default() };
+    let opt = Options {
+        seqs: 16,
+        ctx: 2816,
+        batch: 256,
+        precision: if flag("precise") { Precision::Precise } else { Precision::Auto },
+        ..Default::default()
+    };
     let mut m = GpuModel::load(&gpu, plan, &store, opt)?;
     println!("load: {:.2} s", start.elapsed().as_secs_f32());
 
@@ -78,19 +96,26 @@ fn main() -> Result<()> {
         println!("prefill 2560 tokens: {:.0} tokens/s", 2560.0 / t.elapsed().as_secs_f32());
     }
     for (seqs, at) in [(1u32, 32u32), (1, 2560), (4, 32), (16, 32)] {
-        let mut lap = |steps: u32| -> Result<f32> {
+        // Linear attention can only continue from where a sequence is, so those get their tokens first.
+        if hybrid {
+            for seq in 0..seqs {
+                let start: Vec<_> = prompt[..at as usize].iter().map(|t| Token { seq, logits: false, ..*t }).collect();
+                m.forward(&start, None)?;
+            }
+        }
+        let mut lap = |from: u32, steps: u32| -> Result<f32> {
             let t = Instant::now();
-            for i in 0..steps {
-                let batch: Vec<_> =
-                    (0..seqs).map(|seq| Token { id: i + seq, seq, pos: at + i, logits: true }).collect();
-                m.forward(&batch, None)?;
+            for i in from..from + steps {
+                let token = |seq| Token { id: i + seq, seq, pos: at + i, logits: true };
+                m.forward(&(0..seqs).map(token).collect::<Vec<_>>(), None)?;
             }
             Ok((steps * seqs) as f32 / t.elapsed().as_secs_f32())
         };
-        lap(50)?;
-        println!("decode, {seqs} sequence(s) from position {at}: {:.1} tokens/s in total", lap(200)?);
+        lap(0, 50)?;
+        println!("decode, {seqs} sequence(s) from position {at}: {:.1} tokens/s in total", lap(50, 200)?);
     }
-    if std::env::args().any(|a| a == "profile") {
+    if flag("profile") {
+        m.forward(&prompt, None)?;
         let one = [Token { id: 5, seq: 0, pos: 2560, logits: true }];
         for (name, batch) in [("prefill", &prompt[..]), ("decode", &one[..])] {
             m.start_profile()?;

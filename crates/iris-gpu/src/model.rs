@@ -2,19 +2,24 @@
 use crate::device::{BINDINGS, Buffer, Gpu};
 use anyhow::{Result, ensure};
 use ash::vk;
-use iris_model::{Binary, Moe, Op, Plan, Score, Section, Tensor, TensorKind, Token, Unary, Value};
+use iris_model::{Binary, Moe, Op, Plan, Score, Section, StateKind, Tensor, TensorKind, Token, Unary, Value};
 use iris_store::{Format, Store, TableReader};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How layer inputs are represented when several tokens are processed at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Precision {
-    /// Rounds layer inputs to 8 bits when processing several tokens at once.
+    /// `Precise` for models with running state such as linear attention, where errors pile up from token
+    /// to token, and `Fast` for the rest.
+    #[default]
+    Auto,
+    /// 8 bits, except where that is known to do harm.
     Fast,
-    /// Keeps layer inputs in floating point. Much slower for prompts.
-    Exact,
+    /// 16 bits, or 32 without matrix hardware, which is much slower.
+    Precise,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,7 +43,7 @@ impl Default for Options {
             seqs: 1,
             ctx: 4096,
             batch: 256,
-            precision: Precision::Fast,
+            precision: Precision::Auto,
             matrix_hardware: true,
             table_cache: 64 << 20,
         }
@@ -61,6 +66,7 @@ enum Shader {
     Embed,
     Matvec,
     MatmulInt8,
+    MatmulHalf,
     MatmulDot,
     MatmulPlain,
     Map,
@@ -71,13 +77,18 @@ enum Shader {
     AttentionCoop,
     Gather,
     Quantize,
+    ToHalf,
     MoeInt8,
+    MoeHalf,
     MoeDot,
     MoePlain,
     Lookup,
     GroupDot,
     Spread,
     Conv,
+    ConvKeep,
+    Slice,
+    DeltaNet,
     MoeRoute,
     MoeGroup,
     MoeAssign,
@@ -86,24 +97,32 @@ enum Shader {
 }
 
 impl Shader {
+    fn uses_matrices(self) -> bool {
+        use Shader::*;
+        matches!(self, MatmulInt8 | MatmulHalf | MoeInt8 | MoeHalf | AttentionCoop)
+    }
+
     /// Bindings this shader writes; it only reads the rest.
     fn writes(self) -> &'static [usize] {
         match self {
             Shader::Embed
             | Shader::Matvec
             | Shader::MatmulInt8
+            | Shader::MatmulHalf
             | Shader::MatmulDot
             | Shader::MatmulPlain
             | Shader::Rope => &[3],
             Shader::Map | Shader::RmsNorm | Shader::CacheWrite | Shader::Gather => &[2],
             Shader::Attention | Shader::AttentionCoop => &[4],
             Shader::Quantize | Shader::MoeRoute => &[1, 2],
-            Shader::MoeInt8 | Shader::MoeDot | Shader::MoePlain => &[3],
+            Shader::MoeInt8 | Shader::MoeHalf | Shader::MoeDot | Shader::MoePlain => &[3],
             Shader::MoeGroup => &[0, 1],
             Shader::MoeAssign => &[0, 1, 2],
             Shader::MoeGather | Shader::MoeScatter | Shader::GroupDot | Shader::Spread => &[2],
-            Shader::Lookup => &[1],
-            Shader::Conv => &[3],
+            Shader::Lookup | Shader::Slice | Shader::ToHalf => &[1],
+            Shader::Conv => &[4],
+            Shader::ConvKeep => &[2],
+            Shader::DeltaNet => &[6, 7],
         }
     }
 
@@ -115,6 +134,11 @@ impl Shader {
             (Shader::Matvec, true) => spv!("matvec4"),
             (Shader::MatmulInt8, false) => spv!("matmul_int88"),
             (Shader::MatmulInt8, true) => spv!("matmul_int84"),
+            (Shader::MatmulHalf, false) => spv!("matmul_half8"),
+            (Shader::MatmulHalf, true) => spv!("matmul_half4"),
+            (Shader::ToHalf, _) => spv!("to_half"),
+            (Shader::MoeHalf, false) => spv!("matmul_half8x"),
+            (Shader::MoeHalf, true) => spv!("matmul_half4x"),
             (Shader::MatmulDot, false) => spv!("matmul_dot8"),
             (Shader::MatmulDot, true) => spv!("matmul_dot4"),
             (Shader::MatmulPlain, false) => spv!("matmul_plain8"),
@@ -136,7 +160,12 @@ impl Shader {
             (Shader::Lookup, _) => spv!("lookup"),
             (Shader::GroupDot, _) => spv!("group_dot"),
             (Shader::Spread, _) => spv!("spread"),
-            (Shader::Conv, _) => spv!("conv"),
+            (Shader::Conv, false) => spv!("conv"),
+            (Shader::Conv, true) => spv!("convw"),
+            (Shader::ConvKeep, false) => spv!("conv_keep"),
+            (Shader::ConvKeep, true) => spv!("conv_keepw"),
+            (Shader::Slice, _) => spv!("slice"),
+            (Shader::DeltaNet, _) => spv!("delta_net"),
             (Shader::MoeRoute, _) => spv!("moe_route"),
             (Shader::MoeGroup, _) => spv!("moe_group"),
             (Shader::MoeAssign, _) => spv!("moe_assign"),
@@ -170,6 +199,8 @@ pub struct GpuModel {
     tables: Vec<Table>,
     /// Token ids by sequence, kept if the model has lookup tables.
     history: Vec<Vec<u32>>,
+    /// Tokens processed so far in each sequence.
+    lengths: Vec<usize>,
     /// Tokens expected after the current step; see `expect`.
     upcoming: Vec<Token>,
     /// Tells the GPU that table rows have arrived, and the last value used.
@@ -200,6 +231,8 @@ struct Shape {
     tokens: usize,
     runs: usize,
     singles: usize,
+    /// Sequences in the batch; only counted for models that process them one by one.
+    seqs: usize,
     outputs: usize,
     loops: Option<usize>,
     profiling: bool,
@@ -226,6 +259,29 @@ fn stride(width: usize) -> usize {
 /// Positions allocated per sequence. Matrix attention reads whole 32-position tiles.
 fn cache_len(ctx: usize) -> usize {
     ctx.next_multiple_of(32)
+}
+
+/// Positions a convolution's cache holds. If sequences can't be rewound anyway, only what it can reach.
+fn conv_keep(plan: &Plan, reach: usize, ctx: usize) -> usize {
+    if plan.rewindable() { cache_len(ctx).max(reach) } else { reach }
+}
+
+/// Bytes per value in a convolution's cache. Running state is sensitive to errors in what it is fed, and
+/// in models that have it these caches are tiny.
+fn conv_bytes(plan: &Plan) -> usize {
+    if plan.rewindable() { 2 } else { 4 }
+}
+
+/// Bytes per sequence and pass in the first and second buffer of a state.
+fn state_bytes(plan: &Plan, kind: StateKind, ctx: usize) -> (usize, usize) {
+    match kind {
+        StateKind::Attention { kv_heads, head_dim } => {
+            let n = cache_len(ctx) * kv_heads * head_dim * 2;
+            (n, n)
+        }
+        StateKind::Conv { width, reach } => (conv_keep(plan, reach, ctx) * width * conv_bytes(plan), 0),
+        StateKind::Recurrent { size } => (size * 4, 0),
+    }
 }
 
 /// Workgroup size for single-token attention: larger spreads long caches over more of the GPU.
@@ -272,6 +328,36 @@ fn moe_slots(batch: usize, m: &Moe) -> usize {
 /// Upper limit on how many dispatches an op records.
 fn dispatches(op: &Op) -> usize {
     if matches!(op, Op::Moe { .. }) { 16 } else { 4 }
+}
+
+/// How several tokens at once are multiplied by a matrix, fastest first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Multiply {
+    /// Inputs rounded to 8 bits, on matrix hardware with this tile depth.
+    Int8(u32),
+    /// The same without matrix hardware.
+    Dot,
+    /// Inputs in 16-bit floating point, on matrix hardware.
+    Half,
+    /// Inputs as they are. Runs anywhere, slowly.
+    Plain,
+}
+
+impl Multiply {
+    fn choose(gpu: &Gpu, opt: &Options, may_round: bool) -> Multiply {
+        let c = &gpu.caps;
+        match c.int8_depth.filter(|_| opt.matrix_hardware) {
+            Some(depth) if may_round => Multiply::Int8(depth),
+            _ if may_round && c.int8_dot => Multiply::Dot,
+            _ if c.fp16_matrix && opt.matrix_hardware => Multiply::Half,
+            _ => Multiply::Plain,
+        }
+    }
+
+    /// Rows computed by one workgroup.
+    fn rows(self) -> usize {
+        if matches!(self, Multiply::Int8(_) | Multiply::Half) { 64 } else { 16 }
+    }
 }
 
 /// How many workgroups to run.
@@ -327,11 +413,7 @@ impl Recorder<'_> {
         let pipe = match self.pipelines.get(&key) {
             Some(&p) => p,
             None => {
-                let p = self.gpu.pipeline(
-                    s.code(q4),
-                    spec,
-                    matches!(s, Shader::MatmulInt8 | Shader::MoeInt8 | Shader::AttentionCoop),
-                )?;
+                let p = self.gpu.pipeline(s.code(q4), spec, s.uses_matrices())?;
                 self.pipelines.insert(key, p);
                 p
             }
@@ -447,8 +529,9 @@ impl GpuModel {
             .states
             .iter()
             .map(|s| {
-                let n = s.copies * opt.seqs * cache_len(opt.ctx) * s.kv_heads * s.head_dim * 2;
-                Ok((buf(n)?, buf(if s.pair { n } else { 0 })?))
+                let (k, v) = state_bytes(&plan, s.kind, opt.ctx);
+                let n = s.copies * opt.seqs;
+                Ok((buf(n * k)?, buf(n * v)?))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut moe: Option<[usize; 4]> = None; // most pairs, experts, slots, and the widest value
@@ -496,6 +579,7 @@ impl GpuModel {
         let mut m = GpuModel {
             tables,
             history,
+            lengths: vec![0; opt.seqs],
             upcoming: vec![],
             arrived: (arrived, 0),
             gpu: gpu.clone(),
@@ -503,7 +587,7 @@ impl GpuModel {
             slots,
             kv,
             ropes: HashMap::new(),
-            quant: (buf(quantized)?, buf(quantized / 32 * 2)?),
+            quant: (buf(quantized * 2)?, buf(quantized / 32 * 2)?),
             moe: moe
                 .map(|[pairs, experts, slots, width]| {
                     let values = || buf(slots * width * 4);
@@ -520,7 +604,7 @@ impl GpuModel {
                     })
                 })
                 .transpose()?,
-            tokens: Buffer::new(gpu, (batch * 48) as u64, true)?,
+            tokens: Buffer::new(gpu, (batch * 4 * 32) as u64, true)?,
             readback: Buffer::new(gpu, logit_bytes as u64, true)?,
             pipelines: HashMap::new(),
             pool,
@@ -548,7 +632,8 @@ impl GpuModel {
             let (runs, singles) = if matrix { (runs, singles) } else { (0, tokens) };
             // Asking for as many logits as tokens covers the output layer's batched kernels too.
             for outputs in [1, tokens] {
-                let shape = Shape { tokens, runs, singles, outputs, loops: None, profiling: false };
+                let seqs = !self.plan.rewindable() as usize;
+                let shape = Shape { tokens, runs, singles, seqs, outputs, loops: None, profiling: false };
                 if !self.recorded.contains_key(&shape) {
                     self.record(shape)?;
                 }
@@ -590,12 +675,12 @@ impl GpuModel {
 
     fn make_rope_tables(&mut self) -> Result<()> {
         for op in &self.plan.ops {
-            let Op::Rope { head_dim, theta, .. } = *op else { continue };
-            let key = (head_dim, theta.to_bits());
+            let Op::Rope { dims, theta, .. } = *op else { continue };
+            let key = (dims, theta.to_bits());
             if self.ropes.contains_key(&key) {
                 continue;
             }
-            let half = head_dim / 2;
+            let half = dims / 2;
             let table: Vec<[f32; 2]> = (0..self.opt.ctx * half)
                 .map(|i| {
                     let (pos, i) = ((i / half) as f64, (i % half) as f64);
@@ -693,15 +778,22 @@ impl GpuModel {
         ensure!(seq < self.opt.seqs && len <= self.opt.ctx, "sequence {seq} with {len} tokens is out of range");
         let mut out = vec![];
         for (s, (k, v)) in self.plan.states.iter().zip(&self.kv) {
-            let row = (s.head_dim * 2) as u64;
-            let head = cache_len(self.opt.ctx) as u64 * row;
+            let step = state_bytes(&self.plan, s.kind, self.opt.ctx).0 as u64;
             for pass in 0..loops.unwrap_or(s.copies).min(s.copies) {
-                for h in 0..s.kv_heads {
-                    let at = ((pass * self.opt.seqs + seq) * s.kv_heads + h) as u64 * head;
-                    out.push((k.raw, at, len as u64 * row));
-                    if s.pair {
-                        out.push((v.raw, at, len as u64 * row));
+                let at = (pass * self.opt.seqs + seq) as u64 * step;
+                match s.kind {
+                    StateKind::Attention { kv_heads, head_dim } => {
+                        let used = (len * head_dim * 2) as u64;
+                        for h in 0..kv_heads as u64 {
+                            let at = at + h * step / kv_heads as u64;
+                            out.extend([(k.raw, at, used), (v.raw, at, used)]);
+                        }
                     }
+                    StateKind::Conv { width, reach } => {
+                        let used = conv_keep(&self.plan, reach, self.opt.ctx).min(len) * width * conv_bytes(&self.plan);
+                        out.push((k.raw, at, used as u64));
+                    }
+                    StateKind::Recurrent { .. } => out.push((k.raw, at, step)),
                 }
             }
         }
@@ -710,6 +802,8 @@ impl GpuModel {
 
     /// Copies a sequence's state to system memory. `loops` limits looped models to the passes used.
     pub fn save_state(&self, seq: usize, len: usize, loops: Option<usize>) -> Result<Vec<u8>> {
+        let whole = self.plan.rewindable() || len == self.lengths[seq];
+        ensure!(whole, "this model's state can only be saved at its current length, {}", self.lengths[seq]);
         let regions = self.state_regions(seq, len, loops)?;
         let total: u64 = regions.iter().map(|r| r.2).sum();
         let mut out = Vec::with_capacity(total as usize);
@@ -753,6 +847,7 @@ impl GpuModel {
         for (i, t) in tokens.chunks_exact(4).enumerate() {
             self.history[seq][i] = u32::from_le_bytes(t.try_into()?);
         }
+        self.lengths[seq] = len;
         Ok(())
     }
 
@@ -765,6 +860,9 @@ impl GpuModel {
             let tokens = self.history[from][..len].to_vec();
             self.history[to][..len].copy_from_slice(&tokens);
         }
+        let whole = self.plan.rewindable() || len == self.lengths[from];
+        ensure!(whole, "this model's state can only be copied at its current length, {}", self.lengths[from]);
+        self.lengths[to] = len;
         let (src, dst) = (self.state_regions(from, len, loops)?, self.state_regions(to, len, loops)?);
         self.submit(|dev, cmd| unsafe {
             for (s, d) in src.iter().zip(&dst) {
@@ -807,15 +905,33 @@ impl GpuModel {
 
     fn step(&mut self, batch: &[Token], loops: Option<usize>, out: &mut Vec<Vec<f32>>) -> Result<()> {
         let (gpu, opt) = (&self.gpu, &self.opt);
+        // Each sequence's tokens are placed together. Output rows keep the caller's order.
         let mut outputs = 0;
-        let mut entries: Vec<[u32; 4]> = batch
+        let mut rows: Vec<(Token, u32)> = batch
             .iter()
             .map(|t| {
                 let row = if t.logits { outputs } else { NONE };
                 outputs += t.logits as u32;
-                [t.id, t.seq, t.pos, row]
+                (*t, row)
             })
             .collect();
+        rows.sort_by_key(|(t, _)| t.seq);
+        let batch: Vec<Token> = rows.iter().map(|r| r.0).collect();
+        let batch = batch.as_slice();
+        let (mut entries, mut groups): (Vec<[u32; 8]>, _) = (vec![], vec![]);
+        for g in rows.chunk_by(|a, b| a.0.seq == b.0.seq) {
+            let (first, count) = (entries.len() as u32, g.len() as u32);
+            let (seq, pos) = (g[0].0.seq as usize, g[0].0.pos as usize);
+            if self.plan.consecutive() {
+                ensure!(g.iter().enumerate().all(|(i, r)| r.0.pos as usize == pos + i), "tokens must be consecutive");
+                let known = pos == 0 || pos == self.lengths[seq] || (self.plan.rewindable() && pos < self.lengths[seq]);
+                ensure!(known, "sequence {seq} is at {}, not {pos}", self.lengths[seq]);
+            }
+            self.lengths[seq] = pos + g.len();
+            groups.push(first);
+            entries.extend(g.iter().map(|(t, row)| [t.id, t.seq, t.pos, *row, first, count, 0, 0]));
+        }
+        let plan_rewindable = self.plan.rewindable();
         // Runs of 16 consecutive tokens can use matrix attention. The start of each run, then every
         // remaining token, is listed after the tokens themselves.
         let (mut runs, mut singles) = (vec![], vec![]);
@@ -835,14 +951,15 @@ impl GpuModel {
                 i += 1;
             }
         }
-        entries.extend(runs.iter().chain(&singles).map(|&i| [i, 0, 0, 0]));
-        entries.extend((0..batch.len() as u32).map(|i| [i, 0, 0, 0]));
-        self.tokens.bytes_mut()[..entries.len() * 16].copy_from_slice(bytemuck::cast_slice(&entries));
+        entries.extend(runs.iter().chain(&singles).map(|&i| [i, 0, 0, 0, 0, 0, 0, 0]));
+        entries.extend((0..batch.len() as u32).chain(groups.iter().copied()).map(|i| [i, 0, 0, 0, 0, 0, 0, 0]));
+        self.tokens.bytes_mut()[..entries.len() * 32].copy_from_slice(bytemuck::cast_slice(&entries));
 
         let shape = Shape {
             tokens: batch.len(),
             runs: runs.len(),
             singles: singles.len(),
+            seqs: if plan_rewindable { 0 } else { groups.len() },
             outputs: outputs as usize,
             loops,
             profiling: self.timer.is_some(),
@@ -990,7 +1107,7 @@ impl GpuModel {
         let listed = shape.runs + shape.singles;
         let lists = [(shape.tokens, shape.runs), (shape.tokens + shape.runs, shape.singles)];
         let all = (shape.tokens + listed, shape.tokens);
-        let int8_depth = gpu.caps.int8_depth.filter(|_| opt.matrix_hardware);
+        let sequences = (all.0 + all.1, shape.seqs);
         let mut r = Recorder {
             gpu,
             pipelines,
@@ -1014,11 +1131,14 @@ impl GpuModel {
         let width = |v: Value| plan.widths[v.0];
         let whole = |t: Tensor| -> Bind { (weights[t.0].buffer.raw, 0) };
         let scales = |t: Tensor| -> Bind { (weights[t.0].buffer.raw, weights[t.0].scales) };
-        let routers: Vec<Value> =
-            plan.ops.iter().filter_map(|o| if let Op::Moe { scores, .. } = o { Some(*scores) } else { None }).collect();
+        let exact = plan.exact_outputs();
         let mut n = shape.tokens;
-        // Which slot the 8-bit input buffer currently mirrors, so q, k and v share one conversion.
-        let mut mirrored = None;
+        // Which slot the converted input currently mirrors, and whether in 16 bits instead of 8.
+        let mut mirrored: Option<(usize, bool)> = None;
+        let may_round = match opt.precision {
+            Precision::Auto => plan.rewindable(),
+            p => p == Precision::Fast,
+        };
 
         for (s, &passes) in plan.sections.iter().zip(passes) {
             for pass in 0..passes {
@@ -1053,12 +1173,36 @@ impl GpuModel {
                             r.run(Shader::Spread, false, &[], &[slot(*gates), slot(*x), y], &push, per4, n)?;
                         }
                         Op::Conv { x, kernel, dilation, state, .. } => {
-                            let cache = (kv[*state].0.raw, 0);
-                            let (ctx, base) = (cache_len(opt.ctx) as u32, (pass * opt.seqs) as u32);
-                            let push = [w as u32, st, 1, w as u32, ctx, base];
-                            r.run(Shader::CacheWrite, false, &[], &[slot(*x), tokens, cache], &push, per4, n)?;
-                            let push = [w as u32, st, plan.tensors[kernel.0].cols as u32, *dilation as u32, ctx, base];
-                            r.run(Shader::Conv, false, &[], &[cache, whole(*kernel), tokens, y], &push, per4, n)?;
+                            let (cache, base) = ((kv[*state].0.raw, 0), (pass * opt.seqs) as u32);
+                            let (k, wide) = (plan.tensors[kernel.0].cols, conv_bytes(plan) == 4);
+                            let keep = conv_keep(plan, (k - 1) * dilation, opt.ctx) as u32;
+                            let push = [w as u32, st, k as u32, *dilation as u32, keep, base];
+                            let binds = [cache, whole(*kernel), tokens, slot(*x), y];
+                            r.run(Shader::Conv, wide, &[], &binds, &push, per4, n)?;
+                            let push = [w as u32, st, keep, base];
+                            r.run(Shader::ConvKeep, wide, &[], &[slot(*x), tokens, cache], &push, per4, n)?;
+                        }
+                        Op::Slice { x, group, start, len, .. } => {
+                            let push = [w, stride(w), stride(width(*x)), *group, *start, *len].map(|v| v as u32);
+                            r.run(Shader::Slice, false, &[], &[slot(*x), y], &push, per4, n)?;
+                        }
+                        Op::DeltaNet { q, k, v, beta, decay, state, spec, .. } => {
+                            let (list, count) = sequences;
+                            let push = [
+                                stride(width(*q)),
+                                stride(w),
+                                stride(spec.value_heads),
+                                spec.value_heads,
+                                spec.value_heads / spec.key_heads,
+                                spec.value_dim,
+                                pass * opt.seqs,
+                                list,
+                            ];
+                            let [q, k, v, beta, decay] = [q, k, v, beta, decay].map(|x| slot(*x));
+                            let binds = [q, k, v, beta, decay, tokens, (kv[*state].0.raw, 0), y];
+                            let groups = spec.value_heads * spec.value_dim.div_ceil(64);
+                            let dk = [spec.key_dim as u32];
+                            r.run(Shader::DeltaNet, false, &dk, &binds, &push.map(|v| v as u32), groups, count)?;
                         }
                         Op::Embed { table, .. } => {
                             let q4 = weights[table.0].format == Format::Q4;
@@ -1067,63 +1211,50 @@ impl GpuModel {
                         }
                         Op::Linear { x, w: t, .. } => {
                             let q4 = weights[t.0].format == Format::Q4;
-                            let (k, panels) = (width(*x), w.next_multiple_of(64) / 16);
+                            let (k, rows) = (width(*x), w.next_multiple_of(64));
                             let xst = stride(k) as u32;
                             let tiles = n.div_ceil(16);
-                            // Router scores are cheap, and rounding their input could pick other experts.
-                            let fast = opt.precision == Precision::Fast
-                                && (int8_depth.is_some() || gpu.caps.int8_dot)
-                                && !routers.contains(&op.out());
+                            let how = Multiply::choose(gpu, opt, may_round && !exact.contains(&op.out()));
+                            let q = [(quant.0.raw, 0), (quant.1.raw, 0)];
                             if n == 1 {
                                 let binds = [whole(*t), scales(*t), slot(*x), y];
-                                r.run(Shader::Matvec, q4, &[8, 16], &binds, &[k as u32], panels, 1)?;
-                            } else if fast {
-                                let q = [(quant.0.raw, 0), (quant.1.raw, 0)];
-                                if mirrored != Some(plan.slots[x.0]) {
-                                    let groups = (k / 32).div_ceil(64);
-                                    r.run(
-                                        Shader::Quantize,
-                                        false,
-                                        &[],
-                                        &[slot(*x), q[0], q[1]],
-                                        &[k as u32, xst],
-                                        groups,
-                                        n,
-                                    )?;
-                                    mirrored = Some(plan.slots[x.0]);
-                                }
-                                let binds = [whole(*t), scales(*t), q[0], y, q[1]];
-                                let push = [k as u32, st, 0];
-                                if let Some(depth) = int8_depth {
-                                    let tt = tiles.min(4);
-                                    let spec = [tt as u32, 4, depth];
-                                    r.run(
-                                        Shader::MatmulInt8,
-                                        q4,
-                                        &spec,
-                                        &binds,
-                                        &push,
-                                        panels / 4,
-                                        tiles.div_ceil(tt),
-                                    )?;
-                                } else {
-                                    r.run(Shader::MatmulDot, q4, &[], &binds, &push, panels, tiles)?;
-                                }
-                            } else {
+                                r.run(Shader::Matvec, q4, &[8, 16], &binds, &[k as u32], rows / 16, 1)?;
+                                continue;
+                            }
+                            // q, k and v share one conversion of their input.
+                            let half = how == Multiply::Half;
+                            if how != Multiply::Plain && mirrored != Some((plan.slots[x.0], half)) {
+                                let convert = if half { Shader::ToHalf } else { Shader::Quantize };
+                                let binds = &[slot(*x), q[0], q[1]][..if half { 2 } else { 3 }];
+                                r.run(convert, false, &[], binds, &[k as u32, xst], (k / 32).div_ceil(64), n)?;
+                                mirrored = Some((plan.slots[x.0], half));
+                            }
+                            let tt = tiles.min(4);
+                            let (shader, spec) = match how {
+                                Multiply::Int8(depth) => (Shader::MatmulInt8, vec![tt as u32, 4, depth]),
+                                Multiply::Half => (Shader::MatmulHalf, vec![tt as u32, 4]),
+                                Multiply::Dot => (Shader::MatmulDot, vec![]),
+                                Multiply::Plain => (Shader::MatmulPlain, vec![]),
+                            };
+                            let across = if how.rows() == 64 { tiles.div_ceil(tt) } else { tiles };
+                            if how == Multiply::Plain {
                                 let binds = [whole(*t), scales(*t), slot(*x), y];
-                                r.run(Shader::MatmulPlain, q4, &[], &binds, &[k as u32, st, xst, 0], panels, tiles)?;
+                                r.run(shader, q4, &spec, &binds, &[k as u32, st, xst, 0], rows / 16, across)?;
+                            } else {
+                                let binds = [whole(*t), scales(*t), q[0], y, q[1]];
+                                r.run(shader, q4, &spec, &binds, &[k as u32, st, 0], rows / how.rows(), across)?;
                             }
                         }
                         Op::RmsNorm { x, scale, group, eps, .. } => {
-                            let push = [*group as u32, st, plan.tensors[scale.0].cols as u32, f(*eps)];
-                            let binds = [slot(*x), whole(*scale), y];
+                            let push = [*group as u32, st, scale.map_or(0, |s| plan.tensors[s.0].cols) as u32, f(*eps)];
+                            let binds = [slot(*x), scale.map_or(slot(*x), whole), y];
                             r.run(Shader::RmsNorm, false, &[], &binds, &push, w / group, n)?;
                         }
                         Op::Moe { x, scores, gate, up, down, spec, .. } => {
                             let m = moe.as_ref().unwrap();
                             let all = |b: &Buffer| -> Bind { (b.raw, 0) };
                             let (k, h, hst) = (spec.top_k as u32, spec.hidden, stride(spec.hidden) as u32);
-                            let fast = opt.precision == Precision::Fast && (int8_depth.is_some() || gpu.caps.int8_dot);
+                            let how = Multiply::choose(gpu, opt, may_round);
                             r.fill(&m.meta, 0);
                             r.fill(&m.source, NONE);
                             let flag = |b: bool| b as u32;
@@ -1145,9 +1276,7 @@ impl GpuModel {
                             )?;
 
                             // Sizes of the dispatches below, in the order they are numbered there.
-                            let rows = |w: usize| {
-                                (w.next_multiple_of(64) / if fast && int8_depth.is_some() { 64 } else { 16 }) as u32
-                            };
+                            let rows = |w: usize| (w.next_multiple_of(64) / how.rows()) as u32;
                             let (vec4s, quants) =
                                 (|w: usize| w.div_ceil(256) as u32, |w: usize| w.div_ceil(2048) as u32);
                             let by_slot = 0b011011;
@@ -1176,50 +1305,53 @@ impl GpuModel {
                                 |r: &mut Recorder, t: Tensor, x: &Buffer, y: &Buffer, ks: usize, out: u32, i: u64| {
                                     let q4 = weights[t.0].format == Format::Q4;
                                     let step = plan.tensors[t.0].stack_step() as u32;
-                                    let (kind, spec, input) = match (fast, int8_depth) {
-                                        (true, Some(depth)) => (Shader::MoeInt8, vec![1, 4, depth], q[0]),
-                                        (true, None) => (Shader::MoeDot, vec![], q[0]),
-                                        _ => (Shader::MoePlain, vec![], all(x)),
+                                    let (kind, spec, input) = match how {
+                                        Multiply::Int8(depth) => (Shader::MoeInt8, vec![1, 4, depth], q[0]),
+                                        Multiply::Half => (Shader::MoeHalf, vec![1, 4], q[0]),
+                                        Multiply::Dot => (Shader::MoeDot, vec![], q[0]),
+                                        Multiply::Plain => (Shader::MoePlain, vec![], all(x)),
                                     };
                                     let binds = [whole(t), scales(t), input, all(y), q[1], all(&m.tiles)];
-                                    let push = if fast {
+                                    let push = if how != Multiply::Plain {
                                         vec![ks as u32, out, step]
                                     } else {
                                         vec![ks as u32, out, stride(ks) as u32, step]
                                     };
                                     r.run_groups(kind, q4, &spec, &binds, &push, size(i))
                                 };
-                            let quantize = |r: &mut Recorder, x: &Buffer, k: usize, i: u64| {
-                                if !fast {
-                                    return Ok(());
-                                }
+                            let convert = |r: &mut Recorder, x: &Buffer, k: usize, i: u64| {
                                 let push = [k as u32, stride(k) as u32];
-                                r.run_groups(Shader::Quantize, false, &[], &[all(x), q[0], q[1]], &push, size(i))
+                                match how {
+                                    Multiply::Plain => Ok(()),
+                                    Multiply::Half => {
+                                        r.run_groups(Shader::ToHalf, false, &[], &[all(x), q[0]], &push, size(i))
+                                    }
+                                    _ => r.run_groups(
+                                        Shader::Quantize,
+                                        false,
+                                        &[],
+                                        &[all(x), q[0], q[1]],
+                                        &push,
+                                        size(i),
+                                    ),
+                                }
                             };
-                            quantize(&mut r, &m.a, w, 1)?;
+                            convert(&mut r, &m.a, w, 1)?;
                             project(&mut r, *gate, &m.a, &m.b, w, hst, 2)?;
                             project(&mut r, *up, &m.a, &m.c, w, hst, 2)?;
                             let push = [h as u32, hst, hst, 0];
                             let (b, c) = (all(&m.b), all(&m.c));
                             r.run_groups(Shader::Map, false, &[unary(spec.f)], &[b, b, b], &push, size(3))?;
                             r.run_groups(Shader::Map, false, &[binary(Binary::Mul)], &[b, c, b], &push, size(3))?;
-                            quantize(&mut r, &m.b, h, 4)?;
+                            convert(&mut r, &m.b, h, 4)?;
                             project(&mut r, *down, &m.b, &m.c, h, st, 5)?;
                             mirrored = None;
                             r.run(Shader::MoeScatter, false, &[], &[c, all(&m.pairs), y], &[w as u32, st, k], per4, n)?;
                         }
-                        Op::Rope { x, head_dim, theta, .. } => {
-                            let table = (ropes[&(*head_dim, theta.to_bits())].raw, 0);
-                            let push = [w as u32, st, *head_dim as u32];
-                            r.run(
-                                Shader::Rope,
-                                false,
-                                &[],
-                                &[slot(*x), table, tokens, y],
-                                &push,
-                                (w / 2).div_ceil(64),
-                                n,
-                            )?;
+                        Op::Rope { x, head_dim, dims, theta, .. } => {
+                            let table = (ropes[&(*dims, theta.to_bits())].raw, 0);
+                            let push = [w as u32, st, *head_dim as u32, *dims as u32];
+                            r.run(Shader::Rope, false, &[], &[slot(*x), table, tokens, y], &push, w.div_ceil(64), n)?;
                         }
                         Op::Attention { q, k, v, state, spec, .. } => {
                             let (ck, cv) = &kv[*state];
@@ -1257,7 +1389,7 @@ impl GpuModel {
                             n = shape.outputs;
                         }
                     }
-                    if mirrored == Some(plan.slots[op.out().0]) {
+                    if mirrored.is_some_and(|m| m.0 == plan.slots[op.out().0]) {
                         mirrored = None;
                     }
                 }
@@ -1306,6 +1438,7 @@ fn unary(f: Unary) -> u32 {
         Unary::Sigmoid => 8,
         Unary::Tanh => 9,
         Unary::SignedSqrt => 10,
+        Unary::Softplus => 11,
     }
 }
 

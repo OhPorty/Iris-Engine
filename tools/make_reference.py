@@ -14,6 +14,7 @@ import torch
 from safetensors.torch import save_file
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextPLELayer
 from transformers import LlamaConfig, LlamaForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
 out = Path(sys.argv[1])
 SHARED = dict(
@@ -126,3 +127,14 @@ def save_engram():
 
 
 save_engram()
+
+hybrid = Qwen3_5TextConfig(
+    **SHARED | {"num_hidden_layers": 4}, head_dim=32, intermediate_size=160, full_attention_interval=3,
+    linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=32,
+    linear_conv_kernel_dim=4,
+)
+hybrid.partial_rotary_factor = hybrid.rope_parameters["partial_rotary_factor"]
+save("hybrid", Qwen3_5ForCausalLM(hybrid),
+     KEYS + ["intermediate_size", "head_dim", "layer_types", "partial_rotary_factor", "linear_num_key_heads",
+             "linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim"],
+     lambda state: {k: v.squeeze(1) if "conv1d" in k else v for k, v in state.items()})

@@ -7,7 +7,8 @@ mod text;
 
 pub use convert::convert;
 pub use engine::{
-    Config, Done, Engine, Error, ErrorCode, Event, Lease, Level, ModelStatus, Prompt, Reason, Request, Running, State,
+    Config, Done, Engine, Error, ErrorCode, Event, Lease, Level, ModelStatus, Precision, Prompt, Reason, Request,
+    Running, State,
 };
 pub use sample::Sampling;
 pub use text::{Format, Message};

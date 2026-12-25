@@ -1,9 +1,11 @@
 //! Checks that a model plan runs correctly on every backend. Uses small random weights, so no
 //! model has to be downloaded.
 use anyhow::{Context, Result, ensure};
-use iris_cpu::CpuModel;
+use iris_cpu::{CpuModel, Round};
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
-use iris_model::{Adapter, Moe, Plan, PlanBuilder, RowPicker, Score, TensorKind, Token, Unary, Value, blocks};
+use iris_model::{
+    Adapter, Adjust, DeltaNet, Moe, Plan, PlanBuilder, RowPicker, Score, TensorKind, Token, Unary, Value, blocks,
+};
 use iris_store::{Format, Store, Writer, quantize};
 use serde_json::{Value as Json, json};
 use std::{path::Path, sync::Arc};
@@ -50,7 +52,7 @@ fn random_model(
     };
     let list: Vec<_> = plan.tensors.iter().map(|t| (t.name.clone(), kind(t.kind), t.rows, t.cols)).collect();
     let mut w = Writer::create(path, config, &list, attachments)?;
-    for (_, format, rows, cols) in &list {
+    for ((_, format, rows, cols), t) in list.iter().zip(&plan.tensors) {
         // Keeps activations near 1 through many layers; vectors are scales, so they sit around 1.
         let (size, center) = if *format == Format::F32 { (0.2, 1.0) } else { (1.7 / (*cols as f32).sqrt(), 0.0) };
         let parts = if *format == Format::Rows { rows.div_ceil(1 << 18) } else { 1 };
@@ -66,7 +68,8 @@ fn random_model(
                 w.write_part(&data)?;
                 continue;
             }
-            let data: Vec<f32> = (0..rows * cols).map(|_| center + rng.uniform() * size).collect();
+            let mut data: Vec<f32> = (0..rows * cols).map(|_| center + rng.uniform() * size).collect();
+            t.adjust.apply(&mut data);
             w.write_part(&quantize(&data, rows, *cols, *format)?)?;
         }
     }
@@ -91,8 +94,9 @@ pub fn prompt(rng: &mut Rng, vocab: usize, seq: u32, len: usize) -> Vec<Token> {
 
 /// Largest acceptable [`difference`] from the CPU reference with floating-point inputs.
 pub const EXACT_LIMIT: f32 = 0.01;
-/// The same with inputs rounded to 8 bits. Small random models are more sensitive than real ones.
-pub const FAST_LIMIT: f32 = 0.15;
+/// The same with inputs rounded to 8 bits, against the CPU doing the same rounding. Looser, because a tiny
+/// difference can land a value on another integer.
+pub const FAST_LIMIT: f32 = 0.03;
 
 #[derive(Debug)]
 pub struct Report {
@@ -100,6 +104,8 @@ pub struct Report {
     pub fast: f32,
     /// Fast mode without matrix hardware, as on older AMD and Intel GPUs.
     pub fallback: f32,
+    /// Exact mode without matrix hardware.
+    pub plain: f32,
     /// Token-by-token decoding against processing the prompt at once.
     pub cached: f32,
     /// Three sequences mixed in one batch against each on its own.
@@ -118,24 +124,40 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
     let want = prompts.iter().map(|p| cpu.forward(p, loops)).collect::<Result<Vec<_>>>()?;
     let options = Options { seqs, ctx, batch: 64, ..Default::default() };
     let load = |precision| GpuModel::load(gpu, plan.clone(), store, Options { precision, ..options });
-    let worst = |m: &mut GpuModel| -> Result<f32> {
+    // Each mode is compared with the CPU rounding the same way. How much that rounding changes this model's
+    // output says how far a harmless difference in the last digit can spread.
+    let rounded = |round| -> Result<(Vec<_>, f32)> {
+        let mut cpu = CpuModel::load(plan.clone(), store, seqs, ctx)?;
+        cpu.round = round;
+        let out = prompts.iter().map(|p| cpu.forward(p, loops)).collect::<Result<Vec<_>>>()?;
+        let effect = want.iter().zip(&out).map(|(a, b)| difference(a, b)).fold(0.0, f32::max);
+        Ok((out, effect))
+    };
+    let (want_fast, fast_effect) = rounded(Round::Fast)?;
+    let (_, half_effect) = rounded(Round::Half)?;
+    let worst = |m: &mut GpuModel, want: &[Vec<Vec<f32>>]| -> Result<f32> {
         let mut w = 0f32;
-        for (p, want) in prompts.iter().zip(&want) {
+        for (p, want) in prompts.iter().zip(want) {
             w = w.max(difference(want, &m.forward(p, loops)?));
         }
         Ok(w)
     };
-    let mut exact = load(Precision::Exact)?;
+    let rounds = gpu.caps.int8_depth.is_some() || gpu.caps.int8_dot;
+    let want_fast = if rounds { &want_fast } else { &want };
+    let (exact_limit, fast_limit) = (EXACT_LIMIT.max(3.0 * half_effect), FAST_LIMIT.max(1.5 * fast_effect));
+    let mut exact = load(Precision::Precise)?;
     let mut fast = load(Precision::Fast)?;
     let mut fallback = GpuModel::load(gpu, plan.clone(), store, Options { matrix_hardware: false, ..options })?;
     fallback.start_profile()?;
-    let (e, f, b) = (worst(&mut exact)?, worst(&mut fast)?, worst(&mut fallback)?);
+    let off = Options { matrix_hardware: false, precision: Precision::Precise, ..options };
+    let plain = worst(&mut GpuModel::load(gpu, plan.clone(), store, off)?, &want)?;
+    let (e, f, b) = (worst(&mut exact, &want)?, worst(&mut fast, want_fast)?, worst(&mut fallback, want_fast)?);
 
     let matrix = fallback.profile().contains_key("MatmulInt8");
     let ran = !gpu.caps.int8_dot || fallback.profile().contains_key("MatmulDot");
     ensure!(ran && !matrix, "the fallback test did not use the fallback kernel");
 
-    let mut fresh = load(Precision::Exact)?;
+    let mut fresh = load(Precision::Precise)?;
     let mut one_by_one = vec![];
     for t in &prompts[0] {
         one_by_one.extend(fresh.forward(&[*t], loops)?);
@@ -143,7 +165,7 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
     let cached = difference(&want[0], &one_by_one);
 
     // Interleave the sequences, remembering where each token's logits belong.
-    let mut fresh = load(Precision::Exact)?;
+    let mut fresh = load(Precision::Precise)?;
     let (mut mixed, mut expect) = (vec![], vec![]);
     for i in 0..70 {
         for (p, w) in prompts.iter().zip(&want) {
@@ -155,7 +177,7 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
     }
     let batched = difference(&expect, &fresh.forward(&mixed, loops)?);
     // Move the first sequence elsewhere part-way through, by way of system memory and on the GPU.
-    let mut moved = load(Precision::Exact)?;
+    let mut moved = load(Precision::Precise)?;
     let (head, tail) = prompts[0].split_at(40);
     moved.forward(head, loops)?;
     let saved = moved.save_state(0, 40, loops)?;
@@ -167,11 +189,9 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
         restored = restored.max(difference(&want[0][40..], &moved.forward(&tail, loops)?));
     }
 
-    let r = Report { restored, exact: e, fast: f, fallback: b, cached, batched };
-    ensure!(
-        e < EXACT_LIMIT && cached < EXACT_LIMIT && batched.max(restored) < EXACT_LIMIT && f.max(b) < FAST_LIMIT,
-        "backends disagree: {r:?}"
-    );
+    let r = Report { restored, exact: e, fast: f, fallback: b, plain, cached, batched };
+    let ok = [e, plain, cached, batched, restored].iter().all(|d| *d < exact_limit) && f.max(b) < fast_limit;
+    ensure!(ok, "backends disagree (limits {exact_limit}, {fast_limit}): {r:?}");
     Ok(r)
 }
 
@@ -278,6 +298,65 @@ pub fn engram(
     b.add(gated, y)
 }
 
+/// Hybrid decoder: mostly linear attention, with ordinary attention every few layers.
+pub struct ExampleHybrid;
+impl Adapter for ExampleHybrid {
+    fn plan(&self, config: &Json) -> Result<Plan> {
+        let (width, eps) = (size(config, "hidden_size")?, number(config, "rms_norm_eps")? as f32);
+        let head_dim = size(config, "head_dim")?;
+        let attention = blocks::RotaryAttention {
+            heads: size(config, "num_attention_heads")?,
+            kv_heads: size(config, "num_key_value_heads")?,
+            head_dim,
+            theta: number(config, "rope_theta")? as f32,
+            qk_norm: Some(eps),
+            rotary_dims: Some((head_dim as f64 * number(config, "partial_rotary_factor")?) as usize),
+            gated: true,
+            ..Default::default()
+        };
+        let linear = DeltaNet {
+            key_heads: size(config, "linear_num_key_heads")?,
+            value_heads: size(config, "linear_num_value_heads")?,
+            key_dim: size(config, "linear_key_head_dim")?,
+            value_dim: size(config, "linear_value_head_dim")?,
+        };
+        let types = config["layer_types"].as_array().context("config has no layer_types")?;
+        let mut b = PlanBuilder::new(size(config, "vocab_size")?);
+        // This family stores norm scales minus one.
+        let norm = |b: &mut PlanBuilder, x, name: &str| {
+            let y = b.rms_norm(x, name, eps);
+            b.adjust(name, Adjust::Add(1.0));
+            y
+        };
+        let mut x = b.embed("model.embed_tokens.weight", width);
+        for (i, kind) in types.iter().enumerate() {
+            let p = format!("model.layers.{i}");
+            let h = norm(&mut b, x, &format!("{p}.input_layernorm.weight"));
+            let h = match kind.as_str() {
+                Some("linear_attention") => {
+                    let kernel = size(config, "linear_conv_kernel_dim")?;
+                    blocks::gated_delta_net(&mut b, h, &format!("{p}.linear_attn"), linear, kernel, eps)
+                }
+                Some("full_attention") => {
+                    let h = blocks::rotary_attention(&mut b, h, &format!("{p}.self_attn"), &attention);
+                    b.adjust(&format!("{p}.self_attn.q_norm.weight"), Adjust::Add(1.0));
+                    b.adjust(&format!("{p}.self_attn.k_norm.weight"), Adjust::Add(1.0));
+                    h
+                }
+                other => anyhow::bail!("unknown layer type {other:?}"),
+            };
+            x = b.add(x, h);
+            let h = norm(&mut b, x, &format!("{p}.post_attention_layernorm.weight"));
+            let h = blocks::gated_ffn(&mut b, h, &format!("{p}.mlp"), size(config, "intermediate_size")?, Unary::Silu);
+            x = b.add(x, h);
+        }
+        let x = b.outputs(x);
+        let x = norm(&mut b, x, "model.norm.weight");
+        let logits = b.linear(x, "lm_head.weight", size(config, "vocab_size")?);
+        b.finish(logits)
+    }
+}
+
 fn size(config: &Json, key: &str) -> Result<usize> {
     Ok(config[key].as_u64().with_context(|| format!("config has no {key}"))? as usize)
 }
@@ -297,8 +376,8 @@ fn decoder(
         kv_heads: size(config, "num_key_value_heads")?,
         head_dim: width / size(config, "num_attention_heads")?,
         theta: number(config, "rope_theta")? as f32,
-        qkv_bias: false,
         qk_norm,
+        ..Default::default()
     };
     let mut b = PlanBuilder::new(size(config, "vocab_size")?);
     let mut x = b.embed("model.embed_tokens.weight", width);

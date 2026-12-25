@@ -41,6 +41,27 @@ pub struct TensorSpec {
     /// padded to a multiple of 64 rows. The name contains `{}` where the expert's number goes, unless
     /// the model stores them as one three-dimensional tensor.
     pub stack: Option<(usize, usize)>,
+    pub adjust: Adjust,
+}
+
+/// A change made to a vector's values when a model is converted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Adjust {
+    Keep,
+    /// Add a constant. Some models store norm scales minus one.
+    Add(f32),
+    /// Replace x by -exp(x).
+    NegExp,
+}
+
+impl Adjust {
+    pub fn apply(self, values: &mut [f32]) {
+        match self {
+            Adjust::Keep => {}
+            Adjust::Add(a) => values.iter_mut().for_each(|v| *v += a),
+            Adjust::NegExp => values.iter_mut().for_each(|v| *v = -v.exp()),
+        }
+    }
 }
 
 impl TensorSpec {
@@ -63,6 +84,8 @@ pub enum Unary {
     Tanh,
     /// Square root of the size, keeping the sign. Sizes below 1e-6 count as 1e-6; zero stays zero.
     SignedSqrt,
+    /// ln(1 + exp(x))
+    Softplus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +104,16 @@ pub struct Attention {
     pub head_dim: usize,
     /// Multiplies the query-key products; normally `1 / sqrt(head_dim)`.
     pub scale: f32,
+}
+
+/// Linear attention with the gated delta rule: each head keeps one key_dim x value_dim matrix.
+#[derive(Clone, Copy, Debug)]
+pub struct DeltaNet {
+    /// Fewer than `value_heads` means queries and keys are shared between neighbouring heads.
+    pub key_heads: usize,
+    pub value_heads: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
 }
 
 /// How router scores become the weights of the chosen experts.
@@ -157,6 +190,26 @@ pub enum Op {
         state: usize,
         out: Value,
     },
+    /// Takes `len` values starting at `start` from every `group` values.
+    Slice {
+        x: Value,
+        group: usize,
+        start: usize,
+        len: usize,
+        out: Value,
+    },
+    /// For each token in order: the state is multiplied by exp(`decay`), moved towards `v` for key `k` by a
+    /// fraction `beta`, and read with `q`. `beta` and `decay` have one value per value head.
+    DeltaNet {
+        q: Value,
+        k: Value,
+        v: Value,
+        beta: Value,
+        decay: Value,
+        out: Value,
+        state: usize,
+        spec: DeltaNet,
+    },
     /// `scores` holds one router score per expert.
     Moe {
         x: Value,
@@ -179,15 +232,17 @@ pub enum Op {
     /// Normalizes each `group` of values on its own. `scale` covers the whole width or one group.
     RmsNorm {
         x: Value,
-        scale: Tensor,
+        scale: Option<Tensor>,
         group: usize,
         eps: f32,
         out: Value,
     },
-    /// Rotary position embedding, pairing each value with the one half a head away.
+    /// Rotary position embedding of the first `dims` values of each head, pairing each with the one
+    /// `dims / 2` further on.
     Rope {
         x: Value,
         head_dim: usize,
+        dims: usize,
         theta: f32,
         out: Value,
     },
@@ -237,6 +292,8 @@ impl Op {
             | Op::GroupDot { out, .. }
             | Op::Spread { out, .. }
             | Op::Conv { out, .. }
+            | Op::Slice { out, .. }
+            | Op::DeltaNet { out, .. }
             | Op::Moe { out, .. }
             | Op::Linear { out, .. }
             | Op::RmsNorm { out, .. }
@@ -255,7 +312,9 @@ impl Op {
             Op::Embed { .. } | Op::Lookup { .. } => vec![],
             Op::GroupDot { a, b, .. } => vec![a, b],
             Op::Spread { gates, x, .. } => vec![gates, x],
+            Op::DeltaNet { q, k, v, beta, decay, .. } => vec![q, k, v, beta, decay],
             Op::Conv { x, .. }
+            | Op::Slice { x, .. }
             | Op::Linear { x, .. }
             | Op::RmsNorm { x, .. }
             | Op::Rope { x, .. }
@@ -300,14 +359,22 @@ pub struct Section {
     pub loops: Loops,
 }
 
-/// One attention cache. Looped sections keep a separate copy for each pass.
+/// What a sequence carries from one step to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateKind {
+    /// Keys and values of every token so far.
+    Attention { kv_heads: usize, head_dim: usize },
+    /// Recent inputs of a convolution that looks back `reach` tokens.
+    Conv { width: usize, reach: usize },
+    /// A fixed amount of numbers rewritten at every token.
+    Recurrent { size: usize },
+}
+
+/// Looped sections keep a separate copy for each pass.
 #[derive(Clone, Copy, Debug)]
 pub struct StateSpec {
-    pub kv_heads: usize,
-    pub head_dim: usize,
+    pub kind: StateKind,
     pub copies: usize,
-    /// Attention keeps keys and values; convolutions keep one set of values.
-    pub pair: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -325,6 +392,45 @@ pub struct Plan {
     /// Width of each shared buffer.
     pub slot_widths: Vec<usize>,
     pub logits: Value,
+}
+
+impl Plan {
+    /// Whether a sequence can be cut back to an earlier token. With recurrent state it can only be
+    /// continued from where it is.
+    pub fn rewindable(&self) -> bool {
+        !self.states.iter().any(|s| matches!(s.kind, StateKind::Recurrent { .. }))
+    }
+
+    /// Linear layers whose input is never rounded: they are tiny, and small errors in what they produce have
+    /// large effects. Router scores decide which experts run; linear attention's rates decide how much of its
+    /// state survives.
+    pub fn exact_outputs(&self) -> Vec<Value> {
+        let mut out = vec![];
+        for op in self.ops.iter().rev() {
+            match *op {
+                Op::Moe { scores, .. } => out.push(scores),
+                Op::DeltaNet { q, k, v, beta, decay, .. } => out.extend([q, k, v, beta, decay]),
+                // Follow them back through element-wise steps.
+                Op::Unary { x, out: y, .. }
+                | Op::VectorOp { x, out: y, .. }
+                | Op::Scale { x, out: y, .. }
+                | Op::Slice { x, out: y, .. }
+                | Op::Conv { x, out: y, .. }
+                | Op::RmsNorm { x, out: y, .. }
+                    if out.contains(&y) =>
+                {
+                    out.push(x)
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Whether each sequence's tokens must arrive without gaps.
+    pub fn consecutive(&self) -> bool {
+        self.states.iter().any(|s| !matches!(s.kind, StateKind::Attention { .. }))
+    }
 }
 
 pub struct PlanBuilder {
@@ -382,7 +488,7 @@ impl PlanBuilder {
             self.check(same, || format!("tensor {name} is used with two different shapes"));
             return Tensor(i);
         }
-        self.tensors.push(TensorSpec { name: name.into(), kind, rows, cols, stack: None });
+        self.tensors.push(TensorSpec { name: name.into(), kind, rows, cols, stack: None, adjust: Adjust::Keep });
         Tensor(self.tensors.len() - 1)
     }
 
@@ -415,7 +521,53 @@ impl PlanBuilder {
         self.check(ok, || format!("{name}: groups of {group} don't fit width {w}"));
         let scale = self.tensor(name, TensorKind::Vector, 1, if shared { group } else { w });
         let out = self.value(w);
-        self.ops.push(Op::RmsNorm { x, scale, group, eps, out });
+        self.ops.push(Op::RmsNorm { x, scale: Some(scale), group, eps, out });
+        out
+    }
+
+    /// Scales every `group` values to length 1: `x / sqrt(sum(x^2) + eps)`.
+    pub fn l2_norm(&mut self, x: Value, group: usize, eps: f32) -> Value {
+        let w = self.width(x);
+        self.check(group > 0 && group % 4 == 0 && w % group == 0, || format!("groups of {group} don't fit width {w}"));
+        let out = self.value(w);
+        self.ops.push(Op::RmsNorm { x, scale: None, group, eps: eps / group as f32, out });
+        self.scale(out, 1.0 / (group as f32).sqrt())
+    }
+
+    /// Changes how a vector already used in the plan is converted.
+    pub fn adjust(&mut self, name: &str, how: Adjust) {
+        match self.tensors.iter_mut().find(|t| t.name == name && t.kind == TensorKind::Vector) {
+            Some(t) => t.adjust = how,
+            None => self.check(false, || format!("adjust: there is no vector {name}")),
+        }
+    }
+
+    /// Takes `len` values starting at `start` from every `group` values.
+    pub fn slice(&mut self, x: Value, group: usize, start: usize, len: usize) -> Value {
+        let w = self.width(x);
+        let ok = [group, start, len].iter().all(|v| v % 4 == 0) && len > 0 && start + len <= group && w % group == 0;
+        self.check(ok, || format!("slice: {start}+{len} of every {group} doesn't fit width {w}"));
+        let out = self.value(if group == 0 { len } else { w / group * len });
+        self.ops.push(Op::Slice { x, group, start, len, out });
+        out
+    }
+
+    pub fn delta_net(&mut self, [q, k, v, beta, decay]: [Value; 5], spec: DeltaNet) -> Value {
+        let (kw, vw) = (spec.key_heads * spec.key_dim, spec.value_heads * spec.value_dim);
+        let ok = self.width(q) == kw
+            && self.width(k) == kw
+            && self.width(v) == vw
+            && self.width(beta) == spec.value_heads
+            && self.width(decay) == spec.value_heads
+            && spec.key_heads > 0
+            && spec.value_heads % spec.key_heads == 0
+            && spec.key_dim % 4 == 0;
+        self.check(ok, || format!("delta_net: inputs don't fit {spec:?}"));
+        let state = self.states.len();
+        let size = spec.value_heads * spec.key_dim * spec.value_dim;
+        self.states.push(StateSpec { kind: StateKind::Recurrent { size }, copies: self.copies });
+        let out = self.value(vw);
+        self.ops.push(Op::DeltaNet { q, k, v, beta, decay, out, state, spec });
         out
     }
 
@@ -438,12 +590,16 @@ impl PlanBuilder {
     }
 
     pub fn rope(&mut self, x: Value, head_dim: usize, theta: f32) -> Value {
+        self.partial_rope(x, head_dim, head_dim, theta)
+    }
+
+    /// Rotates only the first `dims` values of each head.
+    pub fn partial_rope(&mut self, x: Value, head_dim: usize, dims: usize, theta: f32) -> Value {
         let w = self.width(x);
-        self.check(head_dim.is_multiple_of(2) && w.is_multiple_of(head_dim), || {
-            format!("rope: bad head size {head_dim} for width {w}")
-        });
+        let ok = dims > 0 && dims % 2 == 0 && dims <= head_dim && w % head_dim == 0;
+        self.check(ok, || format!("rope: {dims} of head size {head_dim} doesn't fit width {w}"));
         let out = self.value(w);
-        self.ops.push(Op::Rope { x, head_dim, theta, out });
+        self.ops.push(Op::Rope { x, head_dim, dims, theta, out });
         out
     }
 
@@ -458,10 +614,8 @@ impl PlanBuilder {
         self.check(ok, || format!("attention: inputs don't fit {spec:?}"));
         let state = self.states.len();
         self.states.push(StateSpec {
-            kv_heads: spec.kv_heads,
-            head_dim: spec.head_dim,
+            kind: StateKind::Attention { kv_heads: spec.kv_heads, head_dim: spec.head_dim },
             copies: self.copies,
-            pair: true,
         });
         let out = self.value(qw);
         self.ops.push(Op::Attention { q, k, v, out, state, spec });
@@ -508,10 +662,11 @@ impl PlanBuilder {
     /// Causal depthwise convolution over the last `kernel` tokens, taken `dilation` apart.
     pub fn conv(&mut self, x: Value, name: &str, kernel: usize, dilation: usize) -> Value {
         let w = self.width(x);
-        self.check(w.is_multiple_of(4) && kernel > 0 && dilation > 0, || format!("{name}: bad convolution"));
-        let kernel = self.tensor(name, TensorKind::Vector, w, kernel);
+        self.check(w.is_multiple_of(4) && kernel > 1 && dilation > 0, || format!("{name}: bad convolution"));
         let state = self.states.len();
-        self.states.push(StateSpec { kv_heads: 1, head_dim: w, copies: self.copies, pair: false });
+        let kind = StateKind::Conv { width: w, reach: (kernel - 1) * dilation };
+        self.states.push(StateSpec { kind, copies: self.copies });
+        let kernel = self.tensor(name, TensorKind::Vector, w, kernel);
         let out = self.value(w);
         self.ops.push(Op::Conv { x, kernel, dilation, state, out });
         out

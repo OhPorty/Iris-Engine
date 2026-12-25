@@ -1,0 +1,71 @@
+#version 460
+// Y = W X with 16-bit cooperative matrices, for inputs that must not be rounded to 8 bits.
+#pragma use_vulkan_memory_model
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#include "common.glsl"
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint T = 4; // 16-token tiles per workgroup
+layout(constant_id = 1) const uint R = 4; // 16-row tiles per workgroup
+layout(push_constant) uniform P { uint K, stride, expert_rows; };
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer S { float16_t s[]; };
+layout(binding = 2) readonly buffer X { float16_t x[]; };
+layout(binding = 3) writeonly buffer Y { float y[]; };
+#ifdef MOE
+layout(binding = 5) readonly buffer Ti { uint tiles[]; }; // expert of each 16-slot tile
+#define FIRST_ROW (tiles[gl_WorkGroupID.y] * expert_rows)
+#else
+#define FIRST_ROW 0
+#endif
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+shared float16_t tile[512 * R]; // weights as whole numbers, which f16 holds exactly
+shared float16_t scale[256 * R];
+
+void main() {
+    uint id = gl_LocalInvocationIndex, i = id / 2, side = id % 2;
+    uint out0 = gl_WorkGroupID.x * 16 * R, row0 = FIRST_ROW + out0, tok0 = gl_WorkGroupID.y * 16 * T;
+    ACC acc[R * T];
+    [[unroll]] for (uint q = 0; q < R * T; q++) acc[q] = ACC(0.0);
+    for (uint g = 0; g < K / 32; g++) {
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            uint at = GROUP(row0 + r * 16 + i, g), base = r * 512 + i * 32 + side * 16;
+            [[unroll]] for (uint c = 0; c < 4; c++) {
+#if BITS == 8
+                f16vec4 v = f16vec4(unpack8(int(w[at * 8 + side * 4 + c])));
+#else
+                f16vec4 v = f16vec4(unpack8(int(half4(w[at * 4 + side * 2 + c / 2], c % 2))));
+#endif
+                [[unroll]] for (uint j = 0; j < 4; j++) tile[base + c * 4 + j] = v[j];
+            }
+            [[unroll]] for (uint j = 0; j < 8; j++) scale[r * 256 + i * 16 + side * 8 + j] = s[at];
+        }
+        barrier();
+        MB b[T * 2];
+        [[unroll]] for (uint t = 0; t < T; t++)
+            [[unroll]] for (uint d = 0; d < 2; d++)
+                coopMatLoad(b[t * 2 + d], x, GROUP(tok0 + t * 16, g) * 32 + d * 16, 32,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint r = 0; r < R; r++) {
+            MA a[2];
+            coopMatLoad(a[0], tile, r * 512, 32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a[1], tile, r * 512 + 16, 32, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sw;
+            coopMatLoad(sw, scale, r * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint t = 0; t < T; t++) {
+                ACC c = coopMatMulAdd(a[0], b[t * 2], ACC(0.0));
+                c = coopMatMulAdd(a[1], b[t * 2 + 1], c);
+                acc[r * T + t] += c * ACC(sw);
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint r = 0; r < R; r++)
+        [[unroll]] for (uint t = 0; t < T; t++)
+            coopMatStore(acc[r * T + t], y, (tok0 + t * 16) * stride + out0 + r * 16, stride,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+}
