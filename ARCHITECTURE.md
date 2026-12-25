@@ -6,7 +6,8 @@ game for VRAM or frame time. The Unreal plugin will live in its own repository a
 over the network protocol described here.
 
 Status: dense, mixture-of-experts, Engram, looped, linear-attention and sparse-attention models work end to end, from a network request to
-generated text, and may be larger than VRAM. Sliding windows are not built. No real model has been run yet. `spikes/vulkan-kernels` is the original kernel test.
+generated text, and may be larger than VRAM. Sliding windows are not built. One real
+model has been run, Qwen2.5-1.5B-Instruct. `spikes/vulkan-kernels` is the original kernel test.
 
 ## Decisions
 
@@ -117,6 +118,12 @@ can tie, because negative ones count as zero; the earliest block then wins.
 default. An adapter may opt in to keeping only the last loop's KV while decoding: with Ouro this
 cut the cache 4x and barely moved GSM8K, but cost 2 points on MATH-500. Sharing KV during prefill cost
 over 10 points on GSM8K [2], so Iris won't offer it.
+
+## Weight formats
+
+Every 32 weights share one 16-bit scale. In 8 bits the scale fits the largest weight. In 4 bits, with only 16 levels, the converter
+tries 74 scales per group and keeps the one with the least squared error, and leaves the embedding and output matrices in 8 bits.
+On Qwen2.5-1.5B that cut the perplexity lost to 4 bits from 15% to 8%.
 
 ## Precision
 
@@ -259,6 +266,16 @@ token, from a Samsung PM9C1a SSD:
 The first row of prefill includes GPU warm-up, which is why the last column is faster than the first. Reading one token's 16
 rows takes 0.4 ms (median) and 0.7 ms (99th percentile); 256 tokens' rows take 20 ms.
 
+**A real model:** Qwen2.5-1.5B-Instruct through the server, with a character description of 246 tokens:
+
+| | 8-bit | 4-bit |
+|---|---|---|
+| First word, new prompt | 143 ms | 88 ms |
+| First word, baked character | 29 ms | 25 ms |
+| One player | 79 tokens/s | 95 tokens/s |
+| 8 players at once: slowest first word | 154 ms | 147 ms |
+| 8 players at once: total | 158 tokens/s | 149 tokens/s |
+
 ## Latency through the full engine
 
 `cargo run --release -p iris-runtime --example latency`: the same size of model, 8-bit, on the RTX 2060. The tokenizer has one
@@ -283,9 +300,19 @@ token per character, so real models need several times fewer tokens for the same
 - **Whole models:** both GPUs match the CPU for every operation, 4 and 8 bits, looped and not, one token at a time, with
   sequences mixed in a batch, after saving and restoring state, and without matrix hardware. Moving weights to system RAM changes
   nothing, down to the last digit.
-- **What rounding does to quality is not known yet.** On the tiny random models, 8-bit inputs change the worst logit by 3-9% for
-  dense and Engram, about half for the hybrid, and with MoE a few tokens near a tie go to another expert. Random models exaggerate
-  this. Only a real model can tell.
+- **A real model:** Qwen2.5-1.5B-Instruct, compared with the original weights in Hugging Face on the first 2,048 tokens of an earlier
+  version of this document:
+
+  | | Loss | Perplexity | Same top token |
+  |---|---|---|---|
+  | Original weights, 32-bit | 3.2886 | 26.81 | |
+  | 8-bit weights, precise | 3.2905 | 26.86 | 98.5% |
+  | 8-bit weights, fast (default) | 3.2912 | 26.88 | 96.8% |
+  | 4-bit weights, precise | 3.3671 | 28.99 | 82.9% |
+  | 4-bit weights, fast | 3.3694 | 29.06 | 82.7% |
+
+  So fast mode's 8-bit inputs cost next to nothing here, although they looked alarming on tiny random models. That is one dense
+  model. Whether it holds for MoE, and whether hybrids could use fast mode too, has not been tested with real weights.
 
 ## GPU support
 
@@ -313,7 +340,7 @@ the fastest choice per GPU and driver.
 ## Build order
 
 1. **Kernel test:** done, except for a run on real AMD hardware.
-2. **Dense path:** done, except for a check against a real model.
+2. **Dense path:** done, and checked against a real model.
 3. **First usable server:** done.
 4. **MoE, Engram, looping, linear attention, models larger than VRAM:** done. Sparse attention: done. Remaining: sliding windows, early exit, last-loop
    caching, and running spilled dense layers on the CPU.

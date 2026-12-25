@@ -18,6 +18,7 @@ pub use table::TableReader;
 
 use anyhow::{Context, Result, ensure};
 use half::f16;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs::File, io::Write, os::unix::fs::FileExt, path::Path};
 
@@ -104,31 +105,60 @@ pub fn quantize(data: &[f32], rows: usize, cols: usize, format: Format) -> Resul
     if format == Format::Rows {
         return Ok(quantize_rows(data, cols));
     }
-    let ints = format.int_bytes(rows, cols);
+    ensure!(data.iter().all(|v| v.is_finite()), "matrix contains a non-finite value");
+    ensure!(data.iter().all(|v| v.abs() < 8e6), "matrix contains a value that is too large");
     let mut out = vec![0u8; format.total_bytes(rows, cols)];
-    let (qs, ss) = out.split_at_mut(ints);
-    for (i, group) in data.chunks_exact(32).enumerate() {
-        let p = packed(i * 32 / cols, i * 32 % cols, cols);
-        let peak = group.iter().fold(0f32, |m, &v| if v.abs() > m.abs() { v } else { m });
-        ensure!(peak.is_finite(), "matrix contains a non-finite value");
-        // 4-bit integers span -8..=7, so the largest value is mapped to -8 whatever its sign.
-        let step = if format == Format::Q8 { peak.abs() / 127.0 } else { peak / -8.0 };
-        let step = f16::from_f32(step);
-        ensure!(step.is_finite(), "matrix value {peak} is too large");
-        ss[p / 32 * 2..][..2].copy_from_slice(&step.to_le_bytes());
-        let inv = if step.to_f32() == 0.0 { 0.0 } else { 1.0 / step.to_f32() };
-        for (j, &v) in group.iter().enumerate() {
-            let q = (v * inv).round();
-            if format == Format::Q8 {
-                qs[p + j] = q.clamp(-127.0, 127.0) as i8 as u8;
-            } else {
-                // Each u32 holds weights 0-3 in its low nibbles and 4-7 in its high nibbles.
-                let n = q.clamp(-8.0, 7.0) as i8 as u8 & 0xF;
-                qs[p / 2 + j / 8 * 4 + j % 4] |= n << (4 * (j / 4 % 2));
+    let (qs, ss) = out.split_at_mut(format.int_bytes(rows, cols));
+    // A panel of 16 rows is one contiguous piece of both parts.
+    let int_panel = format.int_bytes(ROW_ALIGN, cols) / 4;
+    qs.par_chunks_mut(int_panel).zip(ss.par_chunks_mut(cols)).zip(data.par_chunks(16 * cols)).for_each(
+        |((qs, ss), data)| {
+            for (i, group) in data.chunks_exact(32).enumerate() {
+                let p = packed(i * 32 / cols, i * 32 % cols, cols);
+                let step = if format == Format::Q8 { step8(group) } else { step4(group) };
+                ss[p / 32 * 2..][..2].copy_from_slice(&step.to_le_bytes());
+                for (j, &v) in group.iter().enumerate() {
+                    if format == Format::Q8 {
+                        qs[p + j] = nearest(v, step.to_f32(), -127.0, 127.0) as i8 as u8;
+                    } else {
+                        // Each u32 holds weights 0-3 in its low nibbles and 4-7 in its high nibbles.
+                        let n = nearest(v, step.to_f32(), -8.0, 7.0) as i8 as u8 & 0xF;
+                        qs[p / 2 + j / 8 * 4 + j % 4] |= n << (4 * (j / 4 % 2));
+                    }
+                }
+            }
+        },
+    );
+    Ok(out)
+}
+
+/// The multiple of `step` closest to `v`, as a whole number within the limits.
+fn nearest(v: f32, step: f32, low: f32, high: f32) -> f32 {
+    if step == 0.0 { 0.0 } else { (v / step).round().clamp(low, high) }
+}
+
+fn step8(group: &[f32]) -> f16 {
+    f16::from_f32(group.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0)
+}
+
+/// With only 16 levels, fitting the largest value exactly is rarely best. Tries smaller steps, in both
+/// directions because the range -8..=7 is lopsided, and keeps the one with the least squared error.
+fn step4(group: &[f32]) -> f16 {
+    let peak = group.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let error = |step: f16| -> f32 {
+        let s = step.to_f32();
+        group.iter().map(|&v| (v - nearest(v, s, -8.0, 7.0) * s).powi(2)).sum()
+    };
+    let mut best = (f32::INFINITY, f16::ZERO);
+    for levels in (28..=64).map(|i| i as f32 / 4.0) {
+        for step in [f16::from_f32(peak / levels), f16::from_f32(-peak / levels)] {
+            let e = error(step);
+            if e < best.0 {
+                best = (e, step);
             }
         }
     }
-    Ok(out)
+    best.1
 }
 
 fn quantize_rows(data: &[f32], cols: usize) -> Vec<u8> {

@@ -12,8 +12,9 @@ cloud), so it never competes with your game for VRAM or frame time.
 - **Structured output.** Replies held to a JSON Schema, a list of choices, a regex or a grammar, unless cut off by a limit.
 - **Many players at once.** Requests share each GPU step, with priorities, deadlines and cancellation.
 
-**Status: early.** Dense, mixture-of-experts, Engram, looped, linear-attention (hybrid) and sparse-attention models work. It has only been tested on an NVIDIA RTX
-2060 and an Intel UHD 630, with random weights: no real model has been run yet, so output quality is unproven. See
+**Status: early.** Dense, mixture-of-experts, Engram, looped, linear-attention (hybrid) and sparse-attention models work. It has been tested
+on an NVIDIA RTX 2060 and an Intel UHD 630. One real model has been run so far, Qwen2.5-1.5B-Instruct: with 8-bit weights it is
+practically as good as the original. AMD GPUs are untested. See
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Try it
@@ -89,6 +90,18 @@ gating; sparse attention over scored blocks; linear attention (gated DeltaNet); 
 tables (Engram), causal depthwise convolutions, gating, common activations, scaling, tied embeddings, and looped blocks. Matrix
 input widths must be multiples of 32 and head sizes multiples of 8. Not available yet: sliding windows, layer norm, and vision
 or audio input.
+
+### 8 or 4 bits?
+
+Measured with Qwen2.5-1.5B-Instruct on 2,048 tokens of text (lower perplexity is better):
+
+| | Perplexity | Size |
+|---|---|---|
+| Original, 16-bit | 26.81 | 3.09 GB |
+| 8-bit, the default | 26.88 | 1.65 GB |
+| 4-bit (`--q4`) | 29.06 | 0.99 GB |
+
+Use 8 bits if the model fits. Small models suffer more from 4 bits than large ones.
 
 ## Run a server
 

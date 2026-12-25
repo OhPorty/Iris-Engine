@@ -1,7 +1,7 @@
 //! Turns a Hugging Face model folder into a `.iris` file.
 use crate::{Registry, text};
 use anyhow::{Context, Result, ensure};
-use iris_model::TensorKind;
+use iris_model::{Op, TensorKind};
 use iris_store::{Format, SafeTensors, Writer, quantize};
 use std::{fs, path::Path};
 
@@ -52,7 +52,18 @@ pub fn convert(
         let want = if t.kind == TensorKind::Vector && t.rows == 1 { vec![t.cols] } else { vec![t.rows, t.cols] };
         let shape: Vec<_> = shape.iter().copied().filter(|&d| t.kind != TensorKind::Vector || d != 1).collect();
         ensure!(shape == want, "{} has shape {shape:?}, the adapter expects {want:?}", t.name);
-        list.push((t.name.clone(), if t.kind == TensorKind::Vector { Format::F32 } else { format }, t.rows, t.cols));
+        let ends = plan.ops.iter().any(|op| match op {
+            Op::Embed { table, .. } => plan.tensors[table.0].name == t.name,
+            Op::Linear { w, out, .. } => *out == plan.logits && plan.tensors[w.0].name == t.name,
+            _ => false,
+        });
+        // The first and last matrix matter most, so they keep 8 bits.
+        let format = match t.kind {
+            TensorKind::Vector => Format::F32,
+            _ if ends => Format::Q8,
+            _ => format,
+        };
+        list.push((t.name.clone(), format, t.rows, t.cols));
     }
     // Written under another name first, so a failed conversion never looks finished.
     let part = dst.with_extension("iris.part");
