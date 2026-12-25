@@ -132,8 +132,8 @@ guesses borrow the first pass's cache and state, so they need none of their own.
   It drafts only while that is clearly faster, with few requests writing at once.
 - `draft: false` in the config turns it off. `guessed_tokens` in each reply says how many guesses were right.
 
-With Dory 2.0 4B at 4 loops, RTX 2060, one request: reasoning went from 18.5 to 23.0 tokens/s, free text from 18.3 to 20.2, and JSON from
-23.9 to 24.3. One loop costs 24 ms, four cost 54, and checking four tokens costs 83, so even perfect guesses would give 1.4 times.
+With Dory 2.0 4B at 4 loops, RTX 2060, one request, before later speedups: reasoning went from 18.5 to 23.0 tokens/s, free text from
+18.3 to 20.2, and JSON from 23.9 to 24.3. One loop costs 24 ms, four cost 54, and checking four tokens costs 83, so even perfect guesses would give 1.4 times.
 
 **Guessing heads (multi-token prediction, MTP).** Many models come with a layer or two trained to guess the token after next from the
 model's state after one token and the embedding of the next. An adapter describes them with `PlanBuilder::finish_with_head`. They use
@@ -144,8 +144,8 @@ the same check as loop drafting, but a guess costs one layer and the output matr
 - For a second and third guess the head goes on from its own state. Models are trained for a fixed number of guesses, usually one, so
   those are right less often. The engine measures that and guesses no further than it pays.
 - With Qwen3.5-2B in 8 bits, 78% of first guesses are right, 56% of the time the first two, and 40% all three. A guess takes 2.9 ms,
-  a step 12.4, and a step that checks three guesses 19.6. RTX 2060, one request: reasoning went from 74 to 94 tokens/s, free
-  text from 74 to 78, and JSON from 74 to 75.
+  a step 10.0, and a step that checks three guesses 17.6. RTX 2060, one request: reasoning went from 94 to 120 tokens/s, free
+  text from 93 to 99, and JSON stayed at 91.
 - What the head starts from differs between descriptions of the same model. With the state after the last normalization, 78% of
   first guesses were right, with the state before it 73%. If guesses are poor, check this first.
 - Quantizing tools often drop the head. Such files convert and run, only without guessing.
@@ -259,16 +259,16 @@ billion random weights. RTX 2060, times include everything from tokens in to log
 | | 8-bit | 4-bit |
 |---|---|---|
 | Load, file already in the OS cache | 0.5 s | 0.3 s |
-| Prefill, 2,560 tokens | 2,825 tokens/s | 3,000 tokens/s |
-| Decode, 1 sequence, near the start | 94 tokens/s | 121 tokens/s |
-| Decode, 1 sequence, after 2,560 tokens | 84 tokens/s | 105 tokens/s |
-| Decode, 4 sequences, total | 234 tokens/s | 255 tokens/s |
-| Decode, 16 sequences, total | 644 tokens/s | 717 tokens/s |
+| Prefill, 2,560 tokens | 2,945 tokens/s | 3,070 tokens/s |
+| Decode, 1 sequence, near the start | 115 tokens/s | 156 tokens/s |
+| Decode, 1 sequence, after 2,560 tokens | 88 tokens/s | 111 tokens/s |
+| Decode, 4 sequences, total | 254 tokens/s | 276 tokens/s |
+| Decode, 16 sequences, total | 696 tokens/s | 738 tokens/s |
 | Unload | 0.1 s | 0.1 s |
 
 LFM3-1.7B Q8_0 on Apollo ran at 114 decode and 5,050 prefill on this GPU. It is a different architecture, so this is
-a guide, not a benchmark. Next speed work: fewer waits between small kernels in decode, which matter most at 4 bits,
-and the matrix kernels between 5 and 64 tokens, which don't keep the GPU busy.
+a guide, not a benchmark. The same file on the same GPU, 100 tokens including the prompt: 0.94 s in Iris and 0.92 s on Apollo.
+Next speed work: the matrix kernels between 5 and 64 tokens, which don't keep the GPU busy, and prefill.
 
 **Long contexts:** at 16,000 tokens (`bench q8 long`) prefill went from 930 to 1,605 tokens/s and decode from 42 to 58. Three
 changes made the difference, measured with LFM3-1.7B at 26,000 tokens:
@@ -277,6 +277,11 @@ changes made the difference, measured with LFM3-1.7B at 26,000 tokens:
 - **Pairs of heads that share keys** run in one workgroup and read them once. Four at a time was slower, because fewer
   workgroups leave parts of the GPU idle.
 - **One token's attention over a long history is split** into parts that run side by side and are joined afterwards.
+
+**Waits:** a step has hundreds of kernels, and most have to wait for the one before. A Vulkan barrier that also covers the CPU,
+copies and indirect dispatches costs an RTX 2060 several times as much as one between kernels only. The recorder tracks which
+buffers copies and indirect dispatches touch and uses the long one just for those. That took a step of Qwen3.5-2B from 12.4 to 10.0 ms
+and LFM3-1.7B from 91 to 112 tokens/s. `short_waits_are_enough` compares results with both kinds, bit for bit.
 
 **Side by side:** a plan's operations are sorted by how many others they wait for, so independent ones run at the same time. That
 made a step of Qwen3.5-2B 8% faster and LFM3-1.7B about 5%, for a few percent more memory between layers.

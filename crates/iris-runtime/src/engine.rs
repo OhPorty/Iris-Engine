@@ -1487,10 +1487,10 @@ impl Worker {
                 let recent = [&a.job.tokens[a.prompt..], &guesses[j]].concat();
                 let token = match matcher {
                     Some(f) => match f.compute_mask() {
-                        Ok(mask) => sampler.likeliest(row, &recent, |t| mask.is_allowed(t)),
+                        Ok(mask) => sampler.likeliest(row, &recent, Some(mask.as_slice())),
                         Err(_) => None,
                     },
-                    None => sampler.likeliest(row, &recent, |_| true),
+                    None => sampler.likeliest(row, &recent, None),
                 };
                 live[j] = false;
                 let Some(token) = token.filter(|t| guesses[j].len() < room && !a.job.text.ends.contains(t)) else {
@@ -1627,9 +1627,9 @@ fn advance(a: &mut Active, logits: &mut [f32], ctx: usize) -> Result<Option<Reas
     let picked = match matcher {
         Some(m) => {
             let mask = m.compute_mask().map_err(|e| anyhow!("applying the output format: {e}"))?;
-            sampler.pick(logits, written, |t| mask.is_allowed(t))
+            sampler.pick(logits, written, Some(mask.as_slice()))
         }
-        None => sampler.pick(logits, written, |_| true),
+        None => sampler.pick(logits, written, None),
     };
     let token = picked.context("the model produced no usable output")?;
     if text.ends.contains(&token) {

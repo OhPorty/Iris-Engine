@@ -33,6 +33,8 @@ pub struct Options {
     /// Most tokens processed in one step. Larger batches are split.
     pub batch: usize,
     pub precision: Precision,
+    /// Always wait for everything between dependent kernels. Slower; for testing that shorter waits are enough.
+    pub full_waits: bool,
     /// Make room to try tokens and take them back: see [`GpuModel::check`].
     pub guesses: bool,
     /// Keep attention's keys and values in 8 bits instead of 16, with a scale for every 32.
@@ -55,6 +57,7 @@ impl Default for Options {
             precision: Precision::Auto,
             kv8: true,
             guesses: false,
+            full_waits: false,
             matrix_hardware: true,
             table_cache: 64 << 20,
             vram: None,
@@ -1662,7 +1665,7 @@ impl GpuModel {
             writes: vec![],
             used: HashMap::new(),
             copied: false,
-            always_full: !scratch.is_empty(),
+            always_full: opt.full_waits || !scratch.is_empty(),
             later: later.to_vec().into_iter(),
             tables: vec![],
         };

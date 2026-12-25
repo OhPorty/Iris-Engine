@@ -5,8 +5,8 @@ use iris_model::{
 };
 use iris_store::{Format, Store, TensorFiles, Writer, quantize};
 use iris_testkit::{
-    EXACT_LIMIT, ExampleCombined, ExampleDecoder, ExampleEngram, ExampleHead, ExampleHybrid, ExampleMoe, FAST_LIMIT,
-    NgramPicker, Report, conformance, difference, on_gpu, random_weights,
+    EXACT_LIMIT, ExampleCombined, ExampleDecoder, ExampleEngram, ExampleHead, ExampleHybrid, ExampleLooped, ExampleMoe,
+    FAST_LIMIT, NgramPicker, Report, conformance, difference, on_gpu, random_weights,
 };
 use serde_json::Value as Json;
 use std::{path::PathBuf, sync::Arc};
@@ -758,6 +758,97 @@ fn guessing_heads_agree() {
             let mut m = GpuModel::load(&gpus()[0], plan.clone(), &store, opt).unwrap();
             m.forward(&[Token { seq: 0, ..batch[0] }], None).unwrap();
             assert!(m.guess_with_head(&[Token { seq: 0, ..batch[1] }], false, &mut vec![]).is_err());
+        }
+    })
+}
+
+/// Everything a model returns over a fixed, irregular series of steps, as hashes.
+fn irregular_steps(m: &mut GpuModel, head: bool, guess: bool, seed: u64, vocab: usize) -> Vec<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut rng = iris_testkit::Rng(seed);
+    let mut at = [0u32; 3];
+    let (mut out, mut hashes) = (vec![], vec![]);
+    let mut note = |o: &Vec<Vec<f32>>| {
+        let mut h = std::hash::DefaultHasher::new();
+        o.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
+        hashes.push(h.finish());
+    };
+    for _ in 0..60 {
+        let seqs: Vec<usize> = (0..3).filter(|_| rng.below(2) == 0).collect();
+        let mut batch = vec![];
+        for &s in &seqs {
+            let n = [1, 1, 1, 2, 5, 17, 33][rng.below(7)].min(250 - at[s] as usize);
+            batch.extend((0..n as u32).map(|i| Token {
+                id: rng.below(vocab) as u32,
+                seq: s as u32,
+                pos: at[s] + i,
+                logits: true,
+            }));
+            at[s] += n as u32;
+        }
+        if !batch.is_empty() {
+            m.forward_into(&batch, None, &mut out).unwrap();
+            note(&out);
+        }
+        if guess && at[0] > 0 && at[0] < 240 {
+            let t: Vec<_> =
+                (0..3).map(|i| Token { id: rng.below(vocab) as u32, seq: 0, pos: at[0] + i, logits: true }).collect();
+            for (i, t) in t.iter().enumerate().take(2) {
+                if head { m.guess_with_head(&[*t], i > 0, &mut out) } else { m.guess(&[*t], Some(1), i > 0, &mut out) }
+                    .unwrap();
+                note(&out);
+            }
+            m.check(&t, None, &mut out).unwrap();
+            note(&out);
+            at[0] += 1 + rng.below(3) as u32;
+            m.settle(0, at[0] as usize).unwrap();
+        }
+    }
+    hashes
+}
+
+/// Between kernels the GPU waits only as much as they need. A wait that is missing somewhere would show as results that
+/// differ, now and then, from those with full waits.
+#[test]
+fn short_waits_are_enough() {
+    on_gpu(|| {
+        let config = |name: &str| -> Json {
+            let file = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
+            serde_json::from_slice::<Json>(&std::fs::read(file).unwrap()).unwrap()["config"].clone()
+        };
+        let small = |recurrent: bool| serde_json::json!({ "vocab_size": 260, "recurrent": recurrent });
+        // With whether they have a guessing head, and whether they can guess at all.
+        let plans = [
+            (ExampleHead.plan(&small(true)), true, true),
+            (ExampleHead.plan(&small(false)), true, true),
+            (ExampleLooped.plan(&small(true)), false, true),
+            (ExampleHybrid.plan(&config("hybrid")), false, false),
+            (ExampleMoe.plan(&config("moe")), false, false),
+            (ExampleCombined.plan(&config("combined")), false, false),
+        ];
+        for (i, (plan, head, guesses)) in plans.into_iter().enumerate() {
+            let plan = plan.unwrap();
+            let file = Temp::new(&format!("waits-{i}"));
+            random_weights(&plan, &file.0, Format::Q8, 5).unwrap();
+            let store = Store::open(&file.0).unwrap();
+            for gpu in gpus() {
+                for (seed, precision) in [(1, Precision::Precise), (2, Precision::Fast), (3, Precision::Precise)] {
+                    let run = |full_waits| {
+                        let opt = Options {
+                            seqs: 3,
+                            ctx: 256,
+                            batch: 64,
+                            precision,
+                            guesses,
+                            full_waits,
+                            ..Default::default()
+                        };
+                        let mut m = GpuModel::load(&gpu, plan.clone(), &store, opt).unwrap();
+                        irregular_steps(&mut m, head, guesses, seed, plan.vocab)
+                    };
+                    assert!(run(true) == run(false), "{}, model {i}, {precision:?}", gpu.caps.name);
+                }
+            }
         }
     })
 }

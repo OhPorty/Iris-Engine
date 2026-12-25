@@ -483,8 +483,12 @@ fn drafting(architecture: &str, recurrent: bool) {
         // Two at once, and one that goes on from what it wrote.
         let pair: Vec<_> = (0..2).map(|i| send(&e, request(&format!("Pair {i}: "), 50, letters()))).collect();
         let texts: Vec<_> = pair.iter().map(|(_r, rx)| wait(rx).unwrap()).collect();
-        let more = format!("Pair 0: {} and", texts[0].0);
-        out.extend(texts.into_iter().map(|(t, d)| ((t, d.reason, d.output_tokens), d.guessed_tokens)));
+        // Which of their tokens share a step depends on timing, and with it the last digit of every number. So the texts
+        // may differ where two tokens are almost equally likely.
+        out.extend(texts.into_iter().map(|(_, d)| ((String::new(), d.reason, d.output_tokens), d.guessed_tokens)));
+        let (text, d) = run(&e, request("Alone: ", 50, letters()));
+        let more = format!("Alone: {text} and");
+        out.push(((text, d.reason, d.output_tokens), d.guessed_tokens));
         let (text, d) = run(&e, request(&more, 20, letters()));
         out.push(((text, d.reason, d.output_tokens), d.guessed_tokens));
         out
