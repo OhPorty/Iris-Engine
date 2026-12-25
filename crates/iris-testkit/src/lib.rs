@@ -147,7 +147,12 @@ pub fn conformance(gpu: &Arc<Gpu>, plan: &Plan, store: &Store, loops: Option<usi
     let (exact_limit, fast_limit) = (EXACT_LIMIT.max(3.0 * half_effect), FAST_LIMIT.max(1.5 * fast_effect));
     let mut exact = load(Precision::Precise)?;
     let mut fast = load(Precision::Fast)?;
-    let mut fallback = GpuModel::load(gpu, plan.clone(), store, Options { matrix_hardware: false, ..options })?;
+    let mut fallback = GpuModel::load(
+        gpu,
+        plan.clone(),
+        store,
+        Options { matrix_hardware: false, precision: Precision::Fast, ..options },
+    )?;
     fallback.start_profile()?;
     let off = Options { matrix_hardware: false, precision: Precision::Precise, ..options };
     let plain = worst(&mut GpuModel::load(gpu, plan.clone(), store, off)?, &want)?;
