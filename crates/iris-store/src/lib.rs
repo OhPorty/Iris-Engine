@@ -10,6 +10,7 @@
 //! Lookup tables come last. They are read row by row from disk and never loaded.
 //!
 //! A file can also carry small named attachments such as the tokenizer, so it is all a server needs.
+mod gguf_formats;
 mod table;
 mod tensor_files;
 

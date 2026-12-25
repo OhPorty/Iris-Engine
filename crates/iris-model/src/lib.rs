@@ -19,11 +19,25 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// Computes a tensor of the plan that the model's files don't contain in that form, such as one combined from
+    /// several. Called when a model is converted, for every tensor missing from the files.
+    fn derive(&self, config: &serde_json::Value, name: &str, files: &Files) -> Result<Option<Vec<f32>>> {
+        let _ = (config, name, files);
+        Ok(None)
+    }
+
     /// The longest context the model was made for, in tokens, if its config says.
     fn max_ctx(&self, config: &serde_json::Value) -> Option<usize> {
         let of = |c: &serde_json::Value| c["max_position_embeddings"].as_u64().map(|n| n as usize);
         of(config).or_else(|| of(&config["text_config"]))
     }
+}
+
+/// The files a model is converted from.
+pub struct Files<'a> {
+    /// Whether they are in the GGUF format, where some values are stored differently.
+    pub gguf: bool,
+    pub read: &'a dyn Fn(&str) -> Result<Vec<f32>>,
 }
 
 /// A tensor computed at run time, with one row per token.
@@ -151,6 +165,39 @@ pub struct DeltaNet {
     pub value_heads: usize,
     pub key_dim: usize,
     pub value_dim: usize,
+    /// Updates per token, normally 1. Each has its own keys, values and `beta`, all of one update before the next.
+    /// The state decays once, before the first, and is read once, after the last.
+    pub updates: usize,
+}
+
+/// Which row of a table of vectors to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// There is only one.
+    Only,
+    /// One row for each number of loops a request may ask for, fewest first.
+    Loops(Loops),
+    /// One row for each pass of each number of loops: 1 of 1, 1 of 2, 2 of 2, 1 of 3...
+    Pass(Loops),
+}
+
+impl Pick {
+    pub fn rows(&self) -> usize {
+        match self {
+            Pick::Only => 1,
+            Pick::Loops(l) => l.max - l.min + 1,
+            Pick::Pass(l) => (l.min..=l.max).sum(),
+        }
+    }
+
+    /// `requested` is the request's setting; `pass` counts from 0.
+    pub fn row(&self, requested: Option<usize>, pass: usize) -> Result<usize> {
+        Ok(match self {
+            Pick::Only => 0,
+            Pick::Loops(l) => l.resolve(requested)? - l.min,
+            Pick::Pass(l) => (l.min..l.resolve(requested)?).sum::<usize>() + pass,
+        })
+    }
 }
 
 /// How router scores become the weights of the chosen experts.
@@ -320,6 +367,7 @@ pub enum Op {
         f: Binary,
         x: Value,
         t: Tensor,
+        pick: Pick,
         out: Value,
     },
     Scale {
@@ -385,16 +433,16 @@ impl Op {
     }
 }
 
-/// How many times a looped section may run. Not looped is `1..=1`.
+/// How many times a looped section may run. Not looped is `1..=1`. Requests that don't say get the maximum, which is
+/// where a looped model is at its best.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Loops {
     pub min: usize,
     pub max: usize,
-    pub default: usize,
 }
 
 impl Loops {
-    pub const ONCE: Loops = Loops { min: 1, max: 1, default: 1 };
+    pub const ONCE: Loops = Loops { min: 1, max: 1 };
 
     /// The loop count to use for a request.
     pub fn resolve(&self, requested: Option<usize>) -> Result<usize> {
@@ -402,7 +450,7 @@ impl Loops {
         if self.max == 1 {
             return Ok(1);
         }
-        let n = requested.unwrap_or(self.default);
+        let n = requested.unwrap_or(self.max);
         ensure!((self.min..=self.max).contains(&n), "loop count {n} is outside {}..={}", self.min, self.max);
         Ok(n)
     }
@@ -615,9 +663,10 @@ impl PlanBuilder {
     pub fn delta_net(&mut self, [q, k, v, beta, decay]: [Value; 5], spec: DeltaNet) -> Value {
         let (kw, vw) = (spec.key_heads * spec.key_dim, spec.value_heads * spec.value_dim);
         let ok = self.width(q) == kw
-            && self.width(k) == kw
-            && self.width(v) == vw
-            && self.width(beta) == spec.value_heads
+            && spec.updates > 0
+            && self.width(k) == kw * spec.updates
+            && self.width(v) == vw * spec.updates
+            && self.width(beta) == spec.value_heads * spec.updates
             && self.width(decay) == spec.value_heads
             && spec.key_heads > 0
             && spec.value_heads % spec.key_heads == 0
@@ -825,17 +874,30 @@ impl PlanBuilder {
 
     /// Adds a learned vector to every token, such as a linear layer's bias.
     pub fn add_vector(&mut self, x: Value, name: &str) -> Value {
-        self.vector_op(Binary::Add, x, name)
+        self.vector_op(Binary::Add, x, name, Pick::Only)
     }
 
     pub fn mul_vector(&mut self, x: Value, name: &str) -> Value {
-        self.vector_op(Binary::Mul, x, name)
+        self.vector_op(Binary::Mul, x, name, Pick::Only)
     }
 
-    fn vector_op(&mut self, f: Binary, x: Value, name: &str) -> Value {
-        let t = self.tensor(name, TensorKind::Vector, 1, self.width(x));
-        let out = self.value(self.width(x));
-        self.ops.push(Op::VectorOp { f, x, t, out });
+    /// Like `add_vector`, with a vector that depends on the loop. The tensor holds one row for each choice.
+    pub fn add_picked(&mut self, x: Value, name: &str, pick: Pick) -> Value {
+        self.vector_op(Binary::Add, x, name, pick)
+    }
+
+    /// Like `mul_vector`, with a vector that depends on the loop.
+    pub fn mul_picked(&mut self, x: Value, name: &str, pick: Pick) -> Value {
+        self.vector_op(Binary::Mul, x, name, pick)
+    }
+
+    fn vector_op(&mut self, f: Binary, x: Value, name: &str, pick: Pick) -> Value {
+        let w = self.width(x);
+        // Rows are bound one at a time, and GPUs want them to start at multiples of 256 bytes.
+        self.check(pick == Pick::Only || w % 64 == 0, || format!("{name}: width {w} is not a multiple of 64"));
+        let t = self.tensor(name, TensorKind::Vector, pick.rows(), w);
+        let out = self.value(w);
+        self.ops.push(Op::VectorOp { f, x, t, pick, out });
         out
     }
 
@@ -854,7 +916,7 @@ impl PlanBuilder {
 
     /// Runs `body` several times with the same weights, feeding its result back in as its input.
     pub fn repeat(&mut self, loops: Loops, x: Value, body: impl FnOnce(&mut Self, Value) -> Value) -> Value {
-        let valid = loops.min >= 1 && loops.min <= loops.default && loops.default <= loops.max;
+        let valid = loops.min >= 1 && loops.min <= loops.max;
         self.check(valid, || format!("invalid loop range {loops:?}"));
         self.check(self.copies == 1, || "repeat cannot be nested".into());
         // `carried` holds the value handed from one pass to the next.

@@ -1553,8 +1553,11 @@ impl GpuModel {
                             let (list, count) = sequences;
                             let push = [
                                 stride(width(*q)),
+                                stride(width(*k)),
+                                stride(width(*v)),
+                                stride(width(*beta)),
+                                stride(width(*decay)),
                                 stride(w),
-                                stride(spec.value_heads),
                                 spec.value_heads,
                                 spec.value_heads / spec.key_heads,
                                 spec.value_dim,
@@ -1564,7 +1567,7 @@ impl GpuModel {
                             let [q, k, v, beta, decay] = [q, k, v, beta, decay].map(|x| slot(*x));
                             let binds = [q, k, v, beta, decay, tokens, (kv[*state].0.raw, 0), y];
                             let groups = spec.value_heads * spec.value_dim.div_ceil(64);
-                            let dk = [spec.key_dim as u32];
+                            let dk = [spec.key_dim as u32, spec.updates as u32];
                             r.run(Shader::DeltaNet, false, &dk, &binds, &push.map(|v| v as u32), groups, count)?;
                         }
                         Op::Embed { table, .. } => {
@@ -1903,7 +1906,11 @@ impl GpuModel {
                         }
                         Op::Scale { x, by, .. } => map(&mut r, 5, *x, slot(*x), st, *by)?,
                         Op::Binary { f, a, b, .. } => map(&mut r, binary(*f), *a, slot(*b), st, 0.0)?,
-                        Op::VectorOp { f, x, t, .. } => map(&mut r, binary(*f), *x, whole(*t), 0, 0.0)?,
+                        Op::VectorOp { f, x, t, pick, .. } => {
+                            let (buffer, start) = whole(*t);
+                            let row = pick.row(shape.loops, pass)? * w * 4;
+                            map(&mut r, binary(*f), *x, (buffer, start + row as u64), 0, 0.0)?
+                        }
                         Op::Outputs { x, .. } => {
                             r.run(Shader::Gather, false, &[], &[slot(*x), tokens, y], &[w as u32, st], per4, n)?;
                             n = shape.outputs;

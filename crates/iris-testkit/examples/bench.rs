@@ -40,7 +40,7 @@ fn main() -> Result<()> {
         }
         let h = b.rms_norm(x, &format!("{i}.n1"), 1e-5);
         let h = if hybrid && i % 4 != 3 {
-            let spec = DeltaNet { key_heads: 16, value_heads: 32, key_dim: 128, value_dim: 128 };
+            let spec = DeltaNet { key_heads: 16, value_heads: 32, key_dim: 128, value_dim: 128, updates: 1 };
             blocks::gated_delta_net(&mut b, h, &format!("{i}.linear"), spec, 4, 1e-5)
         } else {
             blocks::rotary_attention(&mut b, h, &format!("{i}.attn"), &a)

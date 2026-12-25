@@ -1,7 +1,7 @@
 use iris_cpu::{CpuModel, Round};
 use iris_gpu::{Gpu, GpuModel, Options, Precision};
 use iris_model::{
-    Adapter, Attention, DeltaNet, Loops, Moe, Plan, PlanBuilder, Score, TensorKind, Token, Unary, blocks,
+    Adapter, Attention, DeltaNet, Loops, Moe, Pick, Plan, PlanBuilder, Score, TensorKind, Token, Unary, blocks,
 };
 use iris_store::{Format, Store, TensorFiles, Writer, quantize};
 use iris_testkit::{
@@ -140,7 +140,7 @@ fn sparse_attention_agrees() {
                 b.rms_norm(x, "out_norm", 1e-6)
             };
             let x = match loops {
-                Some(_) => b.repeat(Loops { min: 1, max: 3, default: 1 }, x, body),
+                Some(_) => b.repeat(Loops { min: 1, max: 3 }, x, body),
                 None => body(&mut b, x),
             };
             let x = b.outputs(x);
@@ -157,7 +157,7 @@ fn linear_attention_agrees() {
         for (key_dim, value_dim, loops) in [(128, 128, None), (20, 88, Some(2))] {
             let mut b = PlanBuilder::new(200);
             let x = b.embed("embed", 96);
-            let spec = DeltaNet { key_heads: 2, value_heads: 4, key_dim, value_dim };
+            let spec = DeltaNet { key_heads: 2, value_heads: 4, key_dim, value_dim, updates: 1 };
             let body = |b: &mut PlanBuilder, x| {
                 let h = b.rms_norm(x, "norm", 1e-6);
                 let h = blocks::gated_delta_net(b, h, "mixer", spec, 4, 1e-6);
@@ -165,7 +165,7 @@ fn linear_attention_agrees() {
                 b.rms_norm(x, "out_norm", 1e-6)
             };
             let x = match loops {
-                Some(_) => b.repeat(Loops { min: 1, max: 3, default: 1 }, x, body),
+                Some(_) => b.repeat(Loops { min: 1, max: 3 }, x, body),
                 None => body(&mut b, x),
             };
             let x = b.outputs(x);
@@ -199,7 +199,7 @@ fn engram_agrees() {
                 b.rms_norm(x, "norm", 1e-6)
             };
             let x = match loops {
-                Some(_) => b.repeat(Loops { min: 1, max: 3, default: 1 }, x, body),
+                Some(_) => b.repeat(Loops { min: 1, max: 3 }, x, body),
                 None => body(&mut b, x),
             };
             let x = b.outputs(x);
@@ -354,7 +354,7 @@ fn every_operation_agrees() {
 #[test]
 fn looped_models_agree() {
     on_gpu(|| {
-        let plan = everything(Some(Loops { min: 1, max: 3, default: 2 }));
+        let plan = everything(Some(Loops { min: 1, max: 3 }));
         check("looped", &plan, Some(1));
         check("looped", &plan, Some(3));
     })
@@ -374,7 +374,7 @@ fn looping_equals_unrolling() {
             let mut b = PlanBuilder::new(64);
             let x = b.embed("embed", 32);
             let x = if looped {
-                b.repeat(Loops { min: 1, max: 4, default: 2 }, x, layer)
+                b.repeat(Loops { min: 1, max: 4 }, x, layer)
             } else {
                 let x = layer(&mut b, x);
                 layer(&mut b, x)
@@ -388,8 +388,11 @@ fn looping_equals_unrolling() {
         random_weights(&a, &file.0, Format::Q8, 9).unwrap();
         let store = Store::open(&file.0).unwrap();
         let batch = iris_testkit::prompt(&mut iris_testkit::Rng(3), 64, 0, 20);
-        let run = |p: &Plan| CpuModel::load(p.clone(), &store, 1, 32).unwrap().forward(&batch, None).unwrap();
-        assert!(difference(&run(&a), &run(&b)) < 1e-6);
+        let run = |p: &Plan, loops| CpuModel::load(p.clone(), &store, 1, 32).unwrap().forward(&batch, loops).unwrap();
+        assert!(difference(&run(&a, Some(2)), &run(&b, None)) < 1e-6);
+        // Without a setting, a looped model runs as often as it can.
+        assert_eq!(run(&a, None), run(&a, Some(4)));
+        assert_ne!(run(&a, None), run(&a, Some(2)));
     })
 }
 
@@ -402,7 +405,7 @@ fn mistakes_are_reported() {
         b.attention(x, x, x, bad);
         assert!(b.finish(x).unwrap_err().to_string().contains("attention"));
 
-        let plan = everything(Some(Loops { min: 1, max: 3, default: 2 }));
+        let plan = everything(Some(Loops { min: 1, max: 3 }));
         let file = Temp::new("mistakes");
         random_weights(&plan, &file.0, Format::Q8, 5).unwrap();
         let store = Store::open(&file.0).unwrap();
@@ -524,6 +527,48 @@ fn long_histories_agree() {
                 let d = difference(&want[want.len() - 20..], &one);
                 assert!(d < EXACT_LIMIT, "{}, matrices {matrix_hardware}, single tokens: {d}", gpu.caps.name);
             }
+        }
+    })
+}
+
+/// Linear attention with several updates per token, in a loop whose vectors depend on the pass and the loop count.
+#[test]
+fn loop_dependent_parts_agree() {
+    on_gpu(|| {
+        let loops = Loops { min: 1, max: 3 };
+        let (pass, count) = (Pick::Pass(loops), Pick::Loops(loops));
+        let rows = |n| (0..n).map(|p| pass.row(Some(n), p).unwrap()).collect::<Vec<_>>();
+        assert_eq!((rows(1), rows(2), rows(3)), (vec![0], vec![1, 2], vec![3, 4, 5]));
+        assert_eq!((pass.rows(), count.rows()), (6, 3));
+        assert_eq!((pass.row(None, 2).unwrap(), count.row(None, 0).unwrap()), (5, 2));
+        let spec = DeltaNet { key_heads: 2, value_heads: 4, key_dim: 16, value_dim: 24, updates: 3 };
+        let mut b = PlanBuilder::new(200);
+        let start = b.embed("embed", 64);
+        let x = b.repeat(loops, start, |b, x| {
+            let x = b.mul_picked(x, "by_pass", pass);
+            let x = b.add(x, start);
+            let h = b.rms_norm(x, "norm", 1e-6);
+            let q = b.linear(h, "q", 32);
+            let q = b.l2_norm(q, 16, 1e-6);
+            let k = b.linear(h, "k", 96);
+            let k = b.l2_norm(k, 16, 1e-6);
+            let v = b.linear(h, "v", 288);
+            let beta = b.linear(h, "beta", 12);
+            let beta = b.unary(Unary::Sigmoid, beta);
+            let decay = b.linear(h, "decay", 4);
+            let decay = b.unary(Unary::Softplus, decay);
+            let decay = b.scale(decay, -0.5);
+            let h = b.delta_net([q, k, v, beta, decay], spec);
+            let h = b.linear(h, "out", 64);
+            let x = b.add(x, h);
+            b.rms_norm(x, "out_norm", 1e-6)
+        });
+        let x = b.add_picked(x, "by_count", count);
+        let x = b.outputs(x);
+        let logits = b.linear(x, "embed", 200);
+        let plan = b.finish(logits).unwrap();
+        for n in [1, 2, 3] {
+            check("updates", &plan, Some(n));
         }
     })
 }

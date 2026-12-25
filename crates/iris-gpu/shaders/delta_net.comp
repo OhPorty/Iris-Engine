@@ -5,7 +5,8 @@
 #include "common.glsl"
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint DK = 128; // key size, a multiple of 4
-layout(push_constant) uniform P { uint kstride, vstride, hstride, heads, share, dv, base, list; };
+layout(constant_id = 1) const uint UPDATES = 1; // per token
+layout(push_constant) uniform P { uint qstride, kstride, vstride, bstride, hstride, ystride, heads, share, dv, base, list; };
 layout(binding = 0) readonly buffer Q { vec4 q[]; };
 layout(binding = 1) readonly buffer K { vec4 k[]; };
 layout(binding = 2) readonly buffer V { float v[]; };
@@ -26,20 +27,18 @@ void main() {
     for (uint i = 0; i < DK / 4; i++) s[i] = t.pos == 0 ? vec4(0) : state[at + i];
     for (uint n = first; n < first + t.count; n++) {
         float keep = exp(decay[n * hstride + h]);
-        uint x = n * kstride / 4 + kh;
-        float known = 0;
-        for (uint i = 0; i < DK / 4; i++) {
-            s[i] *= keep;
-            known += dot(s[i], k[x + i]);
+        for (uint i = 0; i < DK / 4; i++) s[i] *= keep;
+        [[unroll]] for (uint u = 0; u < UPDATES; u++) {
+            uint x = n * kstride / 4 + u * (heads / share) * (DK / 4) + kh;
+            float known = 0;
+            for (uint i = 0; i < DK / 4; i++) known += dot(s[i], k[x + i]);
+            // Write only what the state doesn't already predict.
+            float delta = (v[n * vstride + (u * heads + h) * dv + c] - known) * beta[n * bstride + u * heads + h];
+            for (uint i = 0; i < DK / 4; i++) s[i] += k[x + i] * delta;
         }
-        // Write only what the state doesn't already predict.
-        float delta = (v[n * vstride + h * dv + c] - known) * beta[n * hstride + h];
         float r = 0;
-        for (uint i = 0; i < DK / 4; i++) {
-            s[i] += k[x + i] * delta;
-            r += dot(s[i], q[x + i]);
-        }
-        y[n * vstride + h * dv + c] = r;
+        for (uint i = 0; i < DK / 4; i++) r += dot(s[i], q[n * qstride / 4 + kh + i]);
+        y[n * ystride + h * dv + c] = r;
     }
     for (uint i = 0; i < DK / 4; i++) state[at + i] = s[i];
 }

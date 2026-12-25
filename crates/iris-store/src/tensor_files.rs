@@ -1,3 +1,4 @@
+use crate::gguf_formats;
 use anyhow::{Context, Result, bail, ensure};
 use half::{bf16, f16};
 use std::{collections::HashMap, fs::File, os::unix::fs::FileExt, path::Path};
@@ -44,8 +45,8 @@ impl TensorFiles {
         Ok(out)
     }
 
-    /// Opens a GGUF file. Tensors keep the names they have there. Only formats that convert without loss are
-    /// supported: 32 and 16-bit floats, and Q8_0.
+    /// Opens a GGUF file. Tensors keep the names they have there. Reads 32 and 16-bit floats, Q8_0, Q6_K, Q5_K, Q4_K,
+    /// Q4_0, IQ4_XS and IQ3_XXS.
     pub fn open_gguf(path: &Path) -> Result<TensorFiles> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let size = file.metadata()?.len();
@@ -72,19 +73,35 @@ impl TensorFiles {
             ensure!(dims <= 4, "tensor {name} is damaged");
             let mut shape = (0..dims).map(|_| Ok(r.u64()? as usize)).collect::<Result<Vec<_>>>()?;
             shape.reverse(); // GGUF lists the fastest-changing dimension first
+            while shape.len() > 2 && shape[0] == 1 {
+                shape.remove(0); // some files fill up to four dimensions with ones
+            }
             found.push((name, shape, r.u32()?, r.u64()?));
         }
         let data = r.at.next_multiple_of(align);
         let mut out = TensorFiles { files: vec![], tensors: HashMap::new() };
         for (name, shape, kind, offset) in found {
             let count = shape.iter().try_fold(1u64, |n, &d| n.checked_mul(d as u64)).context("damaged GGUF header")?;
-            let (dtype, bytes) = match kind {
-                0 => ("F32", count.checked_mul(4)),
-                1 => ("F16", count.checked_mul(2)),
-                30 => ("BF16", count.checked_mul(2)),
-                8 => ("Q8_0", (count / 32).checked_mul(34)),
-                // Reported only if the tensor is needed.
-                _ => ("a GGUF format that would lose quality when converted; use a Q8_0, F16 or BF16 file", Some(0)),
+            // Unknown formats are reported only if the tensor is needed.
+            let other = format!("GGUF number {kind}");
+            let dtype = match kind {
+                0 => "F32",
+                1 => "F16",
+                30 => "BF16",
+                2 => "Q4_0",
+                8 => "Q8_0",
+                12 => "Q4_K",
+                13 => "Q5_K",
+                14 => "Q6_K",
+                18 => "IQ3_XXS",
+                23 => "IQ4_XS",
+                _ => &other,
+            };
+            let bytes = match (dtype, gguf_formats::size(dtype)) {
+                ("F32", _) => count.checked_mul(4),
+                ("F16" | "BF16", _) => count.checked_mul(2),
+                (_, Some((bytes, weights))) => (count / weights).checked_mul(bytes),
+                _ => Some(0),
             };
             let start = data.checked_add(offset).context("damaged GGUF header")?;
             let end = bytes.and_then(|b| start.checked_add(b)).context("damaged GGUF header")?;
@@ -170,15 +187,10 @@ impl TensorFiles {
             "F32" => raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect(),
             "F16" => two(|b| f16::from_le_bytes(b).to_f32()),
             "BF16" => two(|b| bf16::from_le_bytes(b).to_f32()),
-            // Blocks of 32: a 16-bit scale and 32 signed bytes.
-            "Q8_0" => raw
-                .chunks_exact(34)
-                .flat_map(|b| {
-                    let scale = f16::from_le_bytes([b[0], b[1]]).to_f32();
-                    b[2..].iter().map(move |&q| q as i8 as f32 * scale)
-                })
-                .collect(),
-            other => bail!("tensor {name} has unsupported type {other}"),
+            other => match gguf_formats::unpack(other, &raw) {
+                Some(v) => v,
+                None => bail!("tensor {name} has unsupported type {other}"),
+            },
         };
         ensure!(v.len() == t.shape.iter().product::<usize>(), "tensor {name} is damaged");
         Ok(v)
@@ -263,7 +275,7 @@ mod tests {
         text(&mut f, "one");
         text(&mut f, "three");
         for (name, dims, kind, offset) in
-            [("half", &[2u64, 3][..], 1u32, 0u64), ("eight", &[32, 1], 8, 64), ("four", &[32, 1], 2, 128)]
+            [("half", &[2u64, 3][..], 1u32, 0u64), ("eight", &[32, 1], 8, 64), ("other", &[32, 1], 99, 128)]
         {
             text(&mut f, name);
             f.extend((dims.len() as u32).to_le_bytes());
@@ -291,7 +303,7 @@ mod tests {
         assert_eq!(t.read_f32("new").unwrap(), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
         let want: Vec<f32> = (0..32).map(|i| (i - 16) as f32 * 0.5).collect();
         assert_eq!(t.read_f32("eight").unwrap(), want);
-        assert!(t.read_f32("four").unwrap_err().to_string().contains("Q8_0"));
+        assert!(t.read_f32("other").unwrap_err().to_string().contains("99"));
         // Cut short anywhere up to the end of the last tensor that is checked, the file must be refused.
         let end = full.len() - 64 + 34;
         for cut in (0..end).filter(|c| c % 7 == 0) {

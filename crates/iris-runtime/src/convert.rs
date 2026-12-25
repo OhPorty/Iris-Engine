@@ -1,9 +1,9 @@
 //! Turns a Hugging Face model folder into a `.iris` file.
 use crate::{Registry, text};
 use anyhow::{Context, Result, bail, ensure};
-use iris_model::{Op, TensorKind};
+use iris_model::{Files, Op, TensorKind};
 use iris_store::{Format, TensorFiles, Writer, quantize};
-use std::{fs, path::Path};
+use std::{collections::HashMap, fs, path::Path};
 
 /// Reads `config.json`, the tokenizer files, and either every `.safetensors` file or one `.gguf` file in `src`.
 pub fn convert(
@@ -18,17 +18,42 @@ pub fn convert(
     let plan = registry.plan(&config)?;
     let files: Vec<_> = fs::read_dir(src)?.collect::<Result<Vec<_>, _>>()?.into_iter().map(|e| e.path()).collect();
     let of = |kind: &str| -> Vec<_> { files.iter().filter(|p| p.extension().is_some_and(|e| e == kind)).collect() };
+    let adapter = registry.adapter(&config)?;
+    let gguf = of("safetensors").is_empty();
+    // Tensors that the adapter puts together itself, from tensors under their original names.
+    let mut derived = HashMap::new();
+    let mut derive = |weights: &TensorFiles| -> Result<()> {
+        let read = |name: &str| match adapter.gguf_name(name) {
+            Some(other) if gguf => weights.read_f32(&other),
+            _ => weights.read_f32(name),
+        };
+        for t in plan.tensors.iter().filter(|t| t.kind == TensorKind::Vector) {
+            let other = if gguf { adapter.gguf_name(&t.name) } else { None };
+            if weights.shape(other.as_ref().unwrap_or(&t.name)).is_none()
+                && let Some(v) = adapter.derive(&config, &t.name, &Files { gguf, read: &read })?
+            {
+                let (got, want) = (v.len(), t.rows * t.cols);
+                ensure!(got == want, "the adapter made {got} values for {}, which has {want}", t.name);
+                derived.insert(t.name.clone(), v);
+            }
+        }
+        Ok(())
+    };
     let weights = match (&of("safetensors")[..], &of("gguf")[..]) {
         ([], []) => bail!("{} has no .safetensors or .gguf file", src.display()),
         ([], [file]) => {
             let mut w = TensorFiles::open_gguf(file)?;
-            let adapter = registry.adapter(&config)?;
+            derive(&w)?;
             let named = plan.tensors.iter().filter_map(|t| Some((t.name.clone(), adapter.gguf_name(&t.name)?)));
             w.rename(named);
             w
         }
         ([], _) => bail!("{} has several .gguf files; leave only the one to convert", src.display()),
-        (files, _) => TensorFiles::open(files)?,
+        (files, _) => {
+            let w = TensorFiles::open(files)?;
+            derive(&w)?;
+            w
+        }
     };
 
     let mut extra = vec![];
@@ -54,6 +79,10 @@ pub fn convert(
         if t.stack.is_some() {
             // Checked as each part is read.
             list.push((t.name.clone(), format, t.rows, t.cols));
+            continue;
+        }
+        if derived.contains_key(&t.name) {
+            list.push((t.name.clone(), Format::F32, t.rows, t.cols));
             continue;
         }
         let shape = weights.shape(&t.name).with_context(|| format!("the model has no tensor {}", t.name))?;
@@ -91,9 +120,10 @@ pub fn convert(
             progress(i + 1, list.len());
             continue;
         }
-        let mut values = match plan.tensors[i].stack {
-            Some((count, each)) => weights.read_stack(name, count, each, *cols)?,
-            None => weights.read_f32(name)?,
+        let mut values = match (derived.remove(name), plan.tensors[i].stack) {
+            (Some(v), _) => v,
+            (_, Some((count, each))) => weights.read_stack(name, count, each, *cols)?,
+            _ => weights.read_f32(name)?,
         };
         plan.tensors[i].adjust.apply(&mut values);
         let data = quantize(&values, *rows, *cols, *format).with_context(|| name.clone())?;

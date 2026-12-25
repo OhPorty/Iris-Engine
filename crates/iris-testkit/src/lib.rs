@@ -367,6 +367,7 @@ impl Adapter for ExampleHybrid {
             ..Default::default()
         };
         let linear = DeltaNet {
+            updates: 1,
             key_heads: size(config, "linear_num_key_heads")?,
             value_heads: size(config, "linear_num_value_heads")?,
             key_dim: size(config, "linear_key_head_dim")?,
@@ -435,6 +436,7 @@ impl Adapter for ExampleCombined {
             ..Default::default()
         };
         let linear = DeltaNet {
+            updates: 1,
             key_heads: c("linear_num_key_heads")?,
             value_heads: c("linear_num_value_heads")?,
             key_dim: c("linear_key_head_dim")?,

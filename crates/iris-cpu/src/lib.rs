@@ -207,8 +207,10 @@ impl CpuModel {
                         Op::Binary { f, a, b, .. } => {
                             vals[a.0].iter().zip(&vals[b.0]).map(|(&a, &b)| binary(*f, a, b)).collect()
                         }
-                        Op::VectorOp { f, x, t, .. } => {
-                            vals[x.0].iter().zip(tensors[t.0].iter().cycle()).map(|(&a, &b)| binary(*f, a, b)).collect()
+                        Op::VectorOp { f, x, t, pick, .. } => {
+                            let w = plan.widths[x.0];
+                            let row = &tensors[t.0][pick.row(loops, pass)? * w..][..w];
+                            vals[x.0].iter().zip(row.iter().cycle()).map(|(&a, &b)| binary(*f, a, b)).collect()
                         }
                         Op::Scale { x, by, .. } => vals[x.0].iter().map(|v| v * by).collect(),
                         Op::Outputs { x, .. } => vals[x.0]
@@ -228,7 +230,7 @@ impl CpuModel {
 
 fn delta_net(batch: &[Token], [q, k, v, beta, decay]: [&[f32]; 5], state: &mut [f32], s: &DeltaNet) -> Vec<f32> {
     let (dk, dv) = (s.key_dim, s.value_dim);
-    let mut out = vec![0.0; v.len()];
+    let mut out = vec![0.0; v.len() / s.updates];
     for (n, t) in batch.iter().enumerate() {
         for h in 0..s.value_heads {
             // One dk x dv matrix, column by column.
@@ -236,13 +238,17 @@ fn delta_net(batch: &[Token], [q, k, v, beta, decay]: [&[f32]; 5], state: &mut [
             if t.pos == 0 {
                 m.fill(0.0);
             }
-            let kh = (n * s.key_heads + h * s.key_heads / s.value_heads) * dk;
-            let (q, k, i) = (&q[kh..][..dk], &k[kh..][..dk], n * s.value_heads + h);
+            let share = h * s.key_heads / s.value_heads;
+            let (q, i) = (&q[(n * s.key_heads + share) * dk..][..dk], n * s.value_heads + h);
             for (c, column) in m.chunks_exact_mut(dk).enumerate() {
                 column.iter_mut().for_each(|x| *x *= decay[i].exp());
-                let known: f32 = column.iter().zip(k).map(|(a, b)| a * b).sum();
-                let delta = (v[i * dv + c] - known) * beta[i];
-                column.iter_mut().zip(k).for_each(|(x, k)| *x += k * delta);
+                for u in n * s.updates..(n + 1) * s.updates {
+                    let k = &k[(u * s.key_heads + share) * dk..][..dk];
+                    let j = u * s.value_heads + h;
+                    let known: f32 = column.iter().zip(k).map(|(a, b)| a * b).sum();
+                    let delta = (v[j * dv + c] - known) * beta[j];
+                    column.iter_mut().zip(k).for_each(|(x, k)| *x += k * delta);
+                }
                 out[i * dv + c] = column.iter().zip(q).map(|(a, b)| a * b).sum();
             }
         }
