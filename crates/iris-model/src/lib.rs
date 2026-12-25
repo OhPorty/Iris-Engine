@@ -1070,6 +1070,9 @@ impl PlanBuilder {
         if let Some(e) = self.error {
             bail!("invalid plan: {e}");
         }
+        for ops in self.sections.iter().map(|s| s.ops.clone()).chain(self.head.iter().map(|h| h.ops.clone())) {
+            side_by_side(&mut self.ops[ops]);
+        }
         let kept: Vec<_> = [logits].into_iter().chain(self.head.iter().flat_map(|h| [h.logits, h.carry])).collect();
         let (slots, slot_widths) = assign_slots(&self.ops, &self.sections, &self.widths, &kept);
         Ok(Plan {
@@ -1086,6 +1089,30 @@ impl PlanBuilder {
             head: self.head,
         })
     }
+}
+
+/// Orders operations by how many others they have to wait for, so that independent ones come together. GPUs can run
+/// those at the same time instead of waiting after each.
+fn side_by_side(ops: &mut [Op]) {
+    // Tokens are dropped at `Outputs`, so nothing may move across it.
+    let mut parts = ops.split_inclusive_mut(|op| matches!(op, Op::Outputs { .. }));
+    parts.by_ref().for_each(|part| {
+        let mut depth = vec![0usize; part.len()];
+        for i in 0..part.len() {
+            let (inputs, out) = (part[i].inputs(), part[i].out());
+            // Values are written once, except the one a loop hands from pass to pass.
+            let before = (0..i).filter(|&j| {
+                let made = part[j].out();
+                inputs.contains(&made) || made == out || part[j].inputs().contains(&out)
+            });
+            depth[i] = before.map(|j| depth[j] + 1).max().unwrap_or(0);
+        }
+        // Layers with the same input stay together, because they share its conversion.
+        let mut order: Vec<usize> = (0..part.len()).collect();
+        order.sort_by_key(|&i| (depth[i], part[i].inputs().first().map(|v| v.0), i));
+        let sorted: Vec<Op> = order.iter().map(|&i| part[i].clone()).collect();
+        part.clone_from_slice(&sorted);
+    });
 }
 
 /// Lets values that are never needed at the same time share a buffer.

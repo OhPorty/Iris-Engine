@@ -6,8 +6,8 @@ game for VRAM or frame time. The Unreal plugin will live in its own repository a
 over the network protocol described here.
 
 Status: dense, mixture-of-experts, Engram, looped, linear-attention and sparse-attention models work end to end, from a network request to
-generated text, and may be larger than VRAM. Three real
-models have been run: Qwen2.5-1.5B-Instruct, LFM3-1.7B and Dory 2.0 4B, a looped hybrid. `spikes/vulkan-kernels` is the original kernel test.
+generated text, and may be larger than VRAM. Four real
+models have been run: Qwen2.5-1.5B-Instruct, LFM3-1.7B, Dory 2.0 4B, a looped hybrid, and Qwen3.5-2B with its MTP head. `spikes/vulkan-kernels` is the original kernel test.
 
 ## Decisions
 
@@ -143,6 +143,11 @@ the same check as loop drafting, but a guess costs one layer and the output matr
   values. The whole head runs only to guess.
 - For a second and third guess the head goes on from its own state. Models are trained for a fixed number of guesses, usually one, so
   those are right less often. The engine measures that and guesses no further than it pays.
+- With Qwen3.5-2B in 8 bits, 78% of first guesses are right, 56% of the time the first two, and 40% all three. A guess takes 2.9 ms,
+  a step 12.4, and a step that checks three guesses 19.6. RTX 2060, one request: reasoning went from 74 to 94 tokens/s, free
+  text from 74 to 78, and JSON from 74 to 75.
+- What the head starts from differs between descriptions of the same model. With the state after the last normalization, 78% of
+  first guesses were right, with the state before it 73%. If guesses are poor, check this first.
 - Quantizing tools often drop the head. Such files convert and run, only without guessing.
 - Draft models, separate small models that guess for a large one, aren't supported.
 
@@ -272,6 +277,9 @@ changes made the difference, measured with LFM3-1.7B at 26,000 tokens:
 - **Pairs of heads that share keys** run in one workgroup and read them once. Four at a time was slower, because fewer
   workgroups leave parts of the GPU idle.
 - **One token's attention over a long history is split** into parts that run side by side and are joined afterwards.
+
+**Side by side:** a plan's operations are sorted by how many others they wait for, so independent ones run at the same time. That
+made a step of Qwen3.5-2B 8% faster and LFM3-1.7B about 5%, for a few percent more memory between layers.
 
 **A few tokens at once,** as when a few requests are writing: up to 4 tokens stream the weights once for all of them, so 2 tokens cost
 12 ms instead of 22 (LFM3-1.7B). Results are copied into memory that is reused, which saved 18 ms of 49 at 32 tokens.
