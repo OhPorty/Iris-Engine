@@ -18,6 +18,12 @@ pub trait Adapter: Send + Sync {
         let _ = name;
         None
     }
+
+    /// The longest context the model was made for, in tokens, if its config says.
+    fn max_ctx(&self, config: &serde_json::Value) -> Option<usize> {
+        let of = |c: &serde_json::Value| c["max_position_embeddings"].as_u64().map(|n| n as usize);
+        of(config).or_else(|| of(&config["text_config"]))
+    }
 }
 
 /// A tensor computed at run time, with one row per token.

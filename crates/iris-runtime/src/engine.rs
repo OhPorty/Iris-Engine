@@ -2,6 +2,7 @@
 use crate::{
     Registry,
     sample::{Sampler, Sampling},
+    settings::Limits,
     text::{Format, Message, Text},
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -40,9 +41,11 @@ pub struct Config {
     pub models: PathBuf,
     /// Folder for baked prompts.
     pub cache: PathBuf,
-    /// Conversations kept in VRAM per model. Also the most requests that run at once.
+    /// The most conversations kept in VRAM per model, and so the most requests that run at once. Fewer if the GPU
+    /// has no room for that many of this length. Can be set per model.
     pub seqs: usize,
-    /// Longest conversation in tokens.
+    /// Longest conversation in tokens, for models without a size of their own; see `set_context`. Never more than the
+    /// model's maximum.
     pub ctx: usize,
     /// Most tokens processed per step.
     pub batch: usize,
@@ -73,7 +76,7 @@ impl Default for Config {
             models: "models".into(),
             cache: "cache".into(),
             seqs: 8,
-            ctx: 4096,
+            ctx: 32 << 10,
             batch: 256,
             shared_batch: 64,
             queue: 256,
@@ -136,6 +139,11 @@ impl std::error::Error for Error {}
 
 fn fail<T>(code: ErrorCode, message: impl fmt::Display) -> Result<T, Error> {
     Err(Error { code, message: message.to_string() })
+}
+
+fn too_long(tokens: usize, ctx: usize) -> Error {
+    let message = format!("the prompt has {tokens} tokens; this model's context is set to {ctx}");
+    Error { code: ErrorCode::TooLong, message }
 }
 
 fn invalid(e: anyhow::Error) -> Error {
@@ -225,6 +233,9 @@ pub struct ModelStatus {
     pub bytes: u64,
     /// Bytes of weights that didn't fit in VRAM and are read from system memory.
     pub spilled: u64,
+    /// Longest conversation in tokens and most conversations at once, while loaded.
+    pub ctx: Option<usize>,
+    pub seqs: Option<usize>,
     pub leases: usize,
     pub running: usize,
     pub waiting: usize,
@@ -250,6 +261,7 @@ enum Work {
 struct Job {
     /// The model file this was prepared for.
     fingerprint: String,
+    limits: Limits,
     text: Arc<Text>,
     tokens: Vec<u32>,
     /// Passes, already checked against the model's limits.
@@ -278,6 +290,7 @@ enum Cmd {
 
 struct Loaded {
     fingerprint: String,
+    limits: Limits,
     store: Option<Arc<Store>>,
     hot: Result<Option<Box<GpuModel>>>,
 }
@@ -294,6 +307,7 @@ struct Prepared {
     fingerprint: String,
     text: Arc<Text>,
     plan: Arc<Plan>,
+    limits: Limits,
 }
 
 struct Prefix {
@@ -315,7 +329,7 @@ struct PrefixHeader {
 }
 
 /// Bump when the layout of saved state changes.
-const PREFIX_VERSION: u32 = 1;
+const PREFIX_VERSION: u32 = 2;
 
 struct Shared {
     registry: Registry,
@@ -501,6 +515,7 @@ impl Engine {
             &p,
             Job {
                 fingerprint: p.fingerprint.clone(),
+                limits: p.limits,
                 text: p.text.clone(),
                 tokens,
                 loops,
@@ -541,6 +556,7 @@ impl Engine {
             &p,
             Job {
                 fingerprint: p.fingerprint.clone(),
+                limits: p.limits,
                 text: p.text.clone(),
                 tokens,
                 loops,
@@ -568,12 +584,8 @@ impl Engine {
         if job.tokens.is_empty() {
             return fail(ErrorCode::Invalid, "the prompt is empty");
         }
-        let ctx = self.shared.config.ctx;
-        if job.tokens.len() >= ctx {
-            return fail(
-                ErrorCode::TooLong,
-                format!("the prompt has {} tokens; the context holds {ctx}", job.tokens.len()),
-            );
+        if job.tokens.len() >= p.limits.ctx {
+            return Err(too_long(job.tokens.len(), p.limits.ctx));
         }
         // Different spellings of the same setting must share cached work.
         let mut resolved = None;
@@ -603,14 +615,20 @@ impl Shared {
     /// The tokenizer and plan, loaded on first use and again if the file is replaced.
     fn prepare(&self, info: &Info) -> Result<Prepared> {
         let store = Store::open(&info.path)?;
+        let limits = Limits::of(&self.registry, &self.config, &info.path, store.config())?;
         let mut ready = info.ready.lock().unwrap();
-        if let Some(p) = ready.as_ref().filter(|p| p.fingerprint == store.fingerprint()) {
+        if let Some(p) = ready.as_mut().filter(|p| p.fingerprint == store.fingerprint()) {
+            if p.limits != limits {
+                p.limits = limits;
+                info.prefixes.lock().unwrap().clear(); // others may fit now; they are read from disk again
+            }
             return Ok(p.clone());
         }
         let plan = self.registry.plan(store.config())?;
         let text = Text::load(&store, plan.vocab)?;
         info.prefixes.lock().unwrap().clear();
-        let p = Prepared { fingerprint: store.fingerprint().into(), text: Arc::new(text), plan: Arc::new(plan) };
+        let fingerprint = store.fingerprint().into();
+        let p = Prepared { fingerprint, text: Arc::new(text), plan: Arc::new(plan), limits };
         *ready = Some(p.clone());
         Ok(p)
     }
@@ -627,7 +645,7 @@ impl Shared {
                 let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
                 if path.extension().is_some_and(|e| e == "prefix") && valid_name(&name) {
                     // Files from another model version, or damaged ones, are simply not used.
-                    if let Ok(prefix) = read_prefix(&path, &p.fingerprint, self.config.ctx, p.plan.vocab) {
+                    if let Ok(prefix) = read_prefix(&path, &p.fingerprint, p.limits.ctx, p.plan.vocab) {
                         known.insert(name, Arc::new(prefix));
                     }
                 }
@@ -722,6 +740,8 @@ impl Writer {
 struct Model {
     info: Arc<Info>,
     fingerprint: String,
+    /// The limits asked for when it was loaded.
+    limits: Limits,
     store: Option<Arc<Store>>,
     hot: Option<Box<GpuModel>>,
     /// The load in progress, if any, and what it's for.
@@ -870,6 +890,7 @@ impl Worker {
             let m = Model {
                 info,
                 fingerprint: String::new(),
+                limits: Limits::default(),
                 store: None,
                 hot: None,
                 loading: None,
@@ -907,6 +928,10 @@ impl Worker {
                 if m.hot.is_some() && m.fingerprint != job.fingerprint {
                     m.fail_all(ErrorCode::Unloaded, "the model file was replaced");
                     (m.hot, m.store) = (None, None);
+                }
+                // A changed context size applies as soon as nothing is running.
+                if m.limits != job.limits && m.active.is_empty() && m.queue.is_empty() {
+                    m.hot = None;
                 }
                 m.queue.push(job);
                 self.load(&name, Level::Ready);
@@ -953,6 +978,8 @@ impl Worker {
                             state: m.map_or(State::Cold, Model::state),
                             bytes: fs::metadata(&info.path).map_or(0, |d| d.len()),
                             spilled: m.and_then(|m| m.hot.as_ref()).map_or(0, |h| h.spilled()),
+                            ctx: m.and_then(|m| m.hot.as_ref()).map(|h| h.options().ctx),
+                            seqs: m.and_then(|m| m.hot.as_ref()).map(|h| h.options().seqs),
                             leases: m.map_or(0, |m| m.leases.len()),
                             running: m.map_or(0, |m| m.active.len()),
                             waiting: m.map_or(0, |m| m.queue.len()),
@@ -985,6 +1012,8 @@ impl Worker {
         if level == Level::Ready {
             // Better to unload a model nobody is using than to leave part of this one outside VRAM.
             let size = Store::open(&m.info.path).map_or(0, |s| s.size());
+            let limits = m.info.ready.try_lock().ok().and_then(|p| p.as_ref().map(|p| (p.plan.clone(), p.limits)));
+            let size = size + limits.map_or(0, |(p, l)| l.seqs as u64 * iris_gpu::conversation_bytes(&p, l.ctx));
             if self.gpu.free_vram() < size + size / 4 + (512 << 20) {
                 for (_, o) in self.models.iter_mut().filter(|(n, o)| *n != name && o.hot.is_some() && o.idle()) {
                     o.hot = None;
@@ -1002,11 +1031,12 @@ impl Worker {
             (self.gpu.clone(), self.shared.clone(), m.info.clone(), self.tx.clone(), m.store.clone());
         let name = name.to_string();
         let work = Box::new(move || {
-            let mut out = Loaded { fingerprint: String::new(), store, hot: Ok(None) };
+            let mut out = Loaded { fingerprint: String::new(), limits: Limits::default(), store, hot: Ok(None) };
             out.hot = (|| {
                 let c = &shared.config;
                 let prepared = shared.prepare(&info)?;
                 shared.prefixes(&info, &prepared);
+                out.limits = prepared.limits;
                 // A copy in memory is only good while the file is the same.
                 let mut fresh = Store::open(&info.path)?;
                 out.fingerprint = fresh.fingerprint().into();
@@ -1025,9 +1055,9 @@ impl Worker {
                     Precision::Fast => iris_gpu::Precision::Fast,
                     Precision::Precise => iris_gpu::Precision::Precise,
                 };
-                let opt = Options {
-                    seqs: c.seqs,
-                    ctx: c.ctx,
+                let mut opt = Options {
+                    seqs: prepared.limits.seqs,
+                    ctx: prepared.limits.ctx,
                     batch: c.batch,
                     precision,
                     table_cache: c.table_cache_mb << 20,
@@ -1035,6 +1065,7 @@ impl Worker {
                     ..Default::default()
                 };
                 let store = out.store.as_ref().unwrap();
+                opt.seqs = GpuModel::fitting_seqs(&gpu, &prepared.plan, store.size(), &opt)?;
                 Ok(Some(Box::new(GpuModel::load(&gpu, (*prepared.plan).clone(), store, opt)?)))
             })();
             // Weights already in system memory don't need a second copy there.
@@ -1049,7 +1080,6 @@ impl Worker {
     }
 
     fn loaded(&mut self, name: &str, id: u64, l: Loaded) {
-        let seqs = self.shared.config.seqs;
         let Some(m) = self.models.get_mut(name) else { return };
         if m.loading.is_none_or(|(i, _)| i != id) {
             return; // unloaded, or replaced by a later load, in the meantime
@@ -1057,11 +1087,12 @@ impl Worker {
         m.loading = None;
         m.store = l.store;
         m.fingerprint = l.fingerprint;
+        m.limits = l.limits;
         match l.hot {
             Ok(hot) => {
-                if hot.is_some() {
+                if let Some(h) = &hot {
+                    m.slots = (0..h.options().seqs).map(|_| Slot::default()).collect();
                     m.hot = hot;
-                    m.slots = (0..seqs).map(|_| Slot::default()).collect();
                     m.retried = false;
                 }
                 m.used = Instant::now();
@@ -1157,11 +1188,17 @@ impl Worker {
         m.queue.sort_by_key(|j| std::cmp::Reverse(j.priority)); // stable, so equals stay in order
         while !m.queue.is_empty() && m.slots.iter().any(|s| !s.busy) {
             let job = m.queue.remove(0);
+            let hot = m.hot.as_mut().unwrap();
+            if job.tokens.len() >= hot.options().ctx {
+                // The context size was changed while this model was busy or loading.
+                (job.sink)(Event::Error(too_long(job.tokens.len(), hot.options().ctx)));
+                continue;
+            }
             // At least one token must be processed to get logits.
             let most = job.tokens.len() - matches!(job.work, Work::Generate { .. }) as usize;
             // How much of a cached sequence this prompt can use. State that can't be rewound is only good
             // if the prompt continues from its very end.
-            let rewindable = m.hot.as_ref().unwrap().plan().rewindable();
+            let rewindable = hot.plan().rewindable();
             let common = |t: &[u32]| {
                 let n = t.iter().zip(&job.tokens[..most]).take_while(|(a, b)| a == b).count();
                 if rewindable || n == t.len() { n } else { 0 }
@@ -1172,7 +1209,7 @@ impl Worker {
                     Some(a) => common(&a.job.tokens[..a.done]),
                     None => common(&s.tokens),
                 };
-                if n > best.0 {
+                if n > best.0 && hot.can_cut(i, n) {
                     best = (n, Some(i));
                 }
             }
@@ -1189,14 +1226,14 @@ impl Worker {
                 .filter(|&i| !m.slots[i].busy)
                 .min_by_key(|&i| (!m.slots[i].tokens.is_empty(), m.slots[i].used))
                 .unwrap();
-            let hot = m.hot.as_mut().unwrap();
             let (slot, cached) = match (best, baked) {
                 // Restoring costs a copy from system memory, so it has to save something.
                 (b, Some((n, p))) if n > b.0 => match p.data().and_then(|d| {
                     // Saved state covers the whole prefix; the unused tail is overwritten later.
                     hot.load_state(oldest, p.tokens.len(), p.loops, &d)
                 }) {
-                    Ok(()) => (oldest, n),
+                    Ok(()) if hot.can_cut(oldest, n) => (oldest, n),
+                    Ok(()) => (oldest, 0),
                     Err(_) => (oldest, 0), // a damaged file only costs time
                 },
                 // Continuing a conversation: take over its slot. If only its beginning matches, copy
@@ -1312,7 +1349,7 @@ impl Worker {
             }
         }
         // Choosing tokens is CPU work that would otherwise grow with every player.
-        let ctx = config.ctx;
+        let ctx = hot.options().ctx;
         let picked: Vec<_> = m
             .active
             .par_iter_mut()

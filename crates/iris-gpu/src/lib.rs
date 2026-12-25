@@ -3,4 +3,4 @@ mod device;
 mod model;
 
 pub use device::{Caps, Gpu};
-pub use model::{GpuModel, Options, Precision};
+pub use model::{GpuModel, Options, Precision, conversation_bytes};

@@ -63,7 +63,7 @@ if it has to.
 | `code` | Meaning |
 |---|---|
 | `invalid` | The request is wrong; retrying won't help |
-| `too_long` | The prompt doesn't fit the context |
+| `too_long` | The prompt doesn't fit the model's context; see `ctx` in the README |
 | `not_found` | No such model or prefix |
 | `busy` | Too many requests are waiting; try again shortly |
 | `unloaded` | The model was unloaded or replaced meanwhile |
@@ -110,7 +110,7 @@ Grammars use [llguidance's Lark syntax](https://github.com/guidance-ai/llguidanc
 | | |
 |---|---|
 | `POST /v1/generate` | Same fields. Returns the `done` fields plus `text` once finished. Hanging up cancels it |
-| `GET /v1/models` | Every model: `name`, `state`, `bytes`, `spilled` (bytes in system memory for lack of VRAM), `leases`, `running`, `waiting`, `prefixes`, `error` |
+| `GET /v1/models` | Every model: `name`, `state`, `bytes`, `spilled` (bytes in system memory for lack of VRAM), `ctx` and `seqs` (longest conversation in tokens and most at once; null unless loaded), `leases`, `running`, `waiting`, `prefixes`, `error` |
 | `POST /v1/models/{model}/prewarm` | Starts loading. Body `{"level": "warm"}` stops at system memory |
 | `POST /v1/models/{model}/unload` | Frees it now. Its requests end with `unloaded` |
 | `POST /v1/models/{model}/prefixes` | Bakes a prompt: `{"name": "event-rules", "prompt": "..."}`, or `messages`. Returns when done |

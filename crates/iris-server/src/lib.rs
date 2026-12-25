@@ -8,6 +8,7 @@
 //! ```
 //!
 //! See PROTOCOL.md for the messages.
+mod ctx;
 mod http;
 mod trial;
 mod ws;
@@ -49,6 +50,7 @@ usage:
                                          convert a Hugging Face model (8-bit unless --q4)
   try <trial.json> [config.json] [--save <results.json>]
                                          test a game feature on your models; see TRYING.md
+  ctx [<model>... <size>] [config.json]  show or set how long conversations can be; see ctx --help
   gpus                                   list usable GPUs
 
 IRIS_TOKEN sets the access token. It is required to listen on anything but this machine.";
@@ -63,6 +65,11 @@ pub fn main(registry: Registry) -> ! {
         ["convert", src, dst] => convert(&registry, src, dst, iris_store_format(false)),
         ["convert", src, dst, "--q4"] => convert(&registry, src, dst, iris_store_format(true)),
         ["try", ref rest @ ..] => trial::command(registry, rest),
+        ["ctx", "--help"] => {
+            println!("{}", ctx::USAGE);
+            Ok(())
+        }
+        ["ctx", ref rest @ ..] => ctx::command(&registry, rest),
         ["gpus"] => Gpu::list().map(|l| l.iter().enumerate().for_each(|(i, c)| println!("{i}: {}", c.name))),
         _ => {
             eprintln!("{USAGE}");

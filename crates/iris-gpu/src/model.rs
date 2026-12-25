@@ -1,6 +1,6 @@
 //! Loads a model into VRAM and runs batches of tokens through its plan.
 use crate::device::{BINDINGS, Buffer, Gpu, Place};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ash::vk;
 use iris_model::{Binary, Moe, Op, Plan, Score, Section, StateKind, Tensor, TensorKind, Token, Unary, Value};
 use iris_store::{Format, Store, TableReader};
@@ -57,6 +57,8 @@ impl Default for Options {
 /// Most logit rows returned by one step.
 const MAX_OUTPUTS: usize = 64;
 const STAGING: u64 = 64 << 20;
+/// VRAM left for the driver and for whatever else the machine draws.
+const RESERVE: u64 = 300 << 20;
 const NONE: u32 = u32::MAX;
 
 macro_rules! spv {
@@ -247,6 +249,8 @@ pub struct GpuModel {
     history: Vec<Vec<u32>>,
     /// Tokens processed so far in each sequence.
     lengths: Vec<usize>,
+    /// The most tokens each sequence has held since it last started from nothing.
+    peaks: Vec<usize>,
     /// Tokens expected after the current step; see `expect`.
     upcoming: Vec<Token>,
     /// Tells the GPU that table rows have arrived, and the last value used.
@@ -307,9 +311,22 @@ fn cache_len(ctx: usize) -> usize {
     ctx.next_multiple_of(32)
 }
 
-/// Positions a convolution's cache holds. If sequences can't be rewound anyway, only what it can reach.
+/// How many tokens can be cut off a sequence of a model with convolutions. Keeping their whole history would
+/// take more memory than attention does.
+const REWIND: usize = 4096;
+
+/// Positions a convolution's cache holds: what it can reach, plus what may be cut off if sequences can be rewound.
 fn conv_keep(plan: &Plan, reach: usize, ctx: usize) -> usize {
-    if plan.rewindable() { cache_len(ctx).max(reach) } else { reach }
+    if plan.rewindable() { cache_len(ctx).min(reach + REWIND).max(reach) } else { reach }
+}
+
+/// Bytes of VRAM one conversation of up to `ctx` tokens takes.
+pub fn conversation_bytes(plan: &Plan, ctx: usize) -> u64 {
+    let of = |s: &iris_model::StateSpec| {
+        let (k, v) = state_bytes(plan, s.kind, ctx);
+        (s.copies * (k + v)) as u64
+    };
+    plan.states.iter().map(of).sum()
 }
 
 /// Positions kept for sparse attention's index: whole blocks.
@@ -642,6 +659,40 @@ impl Recorder<'_> {
 }
 
 impl GpuModel {
+    /// How many conversations of `opt.ctx` tokens can be cached at once on this GPU, up to `opt.seqs`. Weights come
+    /// first, unless they don't fit in VRAM anyway.
+    pub fn fitting_seqs(gpu: &Gpu, plan: &Plan, weights: u64, opt: &Options) -> Result<usize> {
+        let each = conversation_bytes(plan, opt.ctx).max(1);
+        let largest = plan.states.iter().map(|s| {
+            let (k, v) = state_bytes(plan, s.kind, opt.ctx);
+            (s.copies * k.max(v)) as u64
+        });
+        let free = gpu.free_vram().saturating_sub(RESERVE).min(opt.vram.unwrap_or(u64::MAX));
+        // Everything else: values between layers, rotation tables, and some slack.
+        let batch = opt.batch.next_multiple_of(64);
+        let values: usize = plan.slot_widths.iter().map(|&w| batch * stride(w) * 4).sum();
+        let rotation = plan.ops.iter().filter_map(|op| match op {
+            Op::Rope { dims, theta, .. } => Some((*dims, theta.to_bits())),
+            _ => None,
+        });
+        let rotation: usize =
+            rotation.collect::<std::collections::HashSet<_>>().iter().map(|r| opt.ctx * r.0 * 4).sum();
+        let other = (values + rotation) as u64 + weights / 32;
+        let room = free.saturating_sub(weights + other);
+        let fits = if room >= each { room / each } else { (free / 4 / each).max(1) };
+        let bound = gpu.max_binding / largest.max().unwrap_or(1).max(1);
+        let gb = |b: u64| b as f64 / 1e9;
+        ensure!(
+            bound > 0 && each <= free,
+            "a context of {} tokens takes {:.1} GB of GPU memory per conversation, and this GPU has {:.1} GB available{}",
+            opt.ctx,
+            gb(each),
+            gb(free),
+            if bound > 0 { "" } else { " in pieces that are too small" }
+        );
+        Ok(opt.seqs.min(fits.min(bound) as usize))
+    }
+
     pub fn load(gpu: &Arc<Gpu>, plan: Plan, store: &Store, opt: Options) -> Result<GpuModel> {
         ensure!(opt.seqs > 0 && opt.ctx > 0 && opt.batch > 0, "seqs, ctx and batch must be at least 1");
         let batch = opt.batch.next_multiple_of(64);
@@ -736,6 +787,7 @@ impl GpuModel {
             tables,
             history,
             lengths: vec![0; opt.seqs],
+            peaks: vec![0; opt.seqs],
             upcoming: vec![],
             arrived: (arrived, 0),
             gpu: gpu.clone(),
@@ -773,8 +825,7 @@ impl GpuModel {
             opt,
             plan,
         };
-        // Room is left for the driver and for whatever else the machine draws.
-        let free = gpu.free_vram().saturating_sub(300 << 20);
+        let free = gpu.free_vram().saturating_sub(RESERVE);
         let free = match m.opt.vram {
             Some(limit) => free.min(limit.saturating_sub(gpu.used.load(Ordering::Relaxed) - before)),
             None => free,
@@ -1002,6 +1053,13 @@ impl GpuModel {
         &self.opt
     }
 
+    /// Whether a sequence can go on from its first `len` tokens, dropping the rest.
+    pub fn can_cut(&self, seq: usize, len: usize) -> bool {
+        let limited = self.plan.states.iter().any(|s| matches!(s.kind, StateKind::Conv { .. }));
+        len == self.lengths[seq]
+            || (self.plan.rewindable() && (!limited || self.peaks[seq] <= len + REWIND || self.opt.ctx <= REWIND))
+    }
+
     /// Where a sequence's first `len` positions live: (buffer, offset, size) of each piece.
     fn state_regions(&self, seq: usize, len: usize, loops: Option<usize>) -> Result<Vec<(vk::Buffer, u64, u64)>> {
         ensure!(seq < self.opt.seqs && len <= self.opt.ctx, "sequence {seq} with {len} tokens is out of range");
@@ -1036,8 +1094,7 @@ impl GpuModel {
 
     /// Copies a sequence's state to system memory. `loops` limits looped models to the passes used.
     pub fn save_state(&self, seq: usize, len: usize, loops: Option<usize>) -> Result<Vec<u8>> {
-        let whole = self.plan.rewindable() || len == self.lengths[seq];
-        ensure!(whole, "this model's state can only be saved at its current length, {}", self.lengths[seq]);
+        ensure!(self.can_cut(seq, len), "sequence {seq} has {} tokens and can't be cut to {len}", self.lengths[seq]);
         let regions = self.state_regions(seq, len, loops)?;
         let total: u64 = regions.iter().map(|r| r.2).sum();
         let mut out = Vec::with_capacity(total as usize);
@@ -1054,6 +1111,7 @@ impl GpuModel {
         if let Some(h) = self.history.get(seq) {
             out.extend(h[..len].iter().flat_map(|t| t.to_le_bytes()));
         }
+        out.extend((self.peaks[seq] as u64).to_le_bytes());
         Ok(out)
     }
 
@@ -1061,6 +1119,7 @@ impl GpuModel {
     pub fn load_state(&mut self, seq: usize, len: usize, loops: Option<usize>, data: &[u8]) -> Result<()> {
         let regions = self.state_regions(seq, len, loops)?;
         let total: u64 = regions.iter().map(|r| r.2).sum();
+        let (data, peak) = data.split_last_chunk::<8>().context("saved state is too short")?;
         let tokens = if self.history.is_empty() { 0 } else { len * 4 };
         ensure!(data.len() >= tokens, "saved state is too short");
         let (data, tokens) = data.split_at(data.len() - tokens);
@@ -1081,7 +1140,7 @@ impl GpuModel {
         for (i, t) in tokens.chunks_exact(4).enumerate() {
             self.history[seq][i] = u32::from_le_bytes(t.try_into()?);
         }
-        self.lengths[seq] = len;
+        (self.lengths[seq], self.peaks[seq]) = (len, u64::from_le_bytes(*peak) as usize);
         Ok(())
     }
 
@@ -1094,9 +1153,8 @@ impl GpuModel {
             let tokens = self.history[from][..len].to_vec();
             self.history[to][..len].copy_from_slice(&tokens);
         }
-        let whole = self.plan.rewindable() || len == self.lengths[from];
-        ensure!(whole, "this model's state can only be copied at its current length, {}", self.lengths[from]);
-        self.lengths[to] = len;
+        ensure!(self.can_cut(from, len), "sequence {from} has {} tokens and can't be cut to {len}", self.lengths[from]);
+        (self.lengths[to], self.peaks[to]) = (len, self.peaks[from]);
         let (src, dst) = (self.state_regions(from, len, loops)?, self.state_regions(to, len, loops)?);
         self.submit(|dev, cmd| unsafe {
             for (s, d) in src.iter().zip(&dst) {
@@ -1158,10 +1216,11 @@ impl GpuModel {
             let (seq, pos) = (g[0].0.seq as usize, g[0].0.pos as usize);
             if self.plan.consecutive() {
                 ensure!(g.iter().enumerate().all(|(i, r)| r.0.pos as usize == pos + i), "tokens must be consecutive");
-                let known = pos == 0 || pos == self.lengths[seq] || (self.plan.rewindable() && pos < self.lengths[seq]);
+                let known = pos == 0 || (pos <= self.lengths[seq] && self.can_cut(seq, pos));
                 ensure!(known, "sequence {seq} is at {}, not {pos}", self.lengths[seq]);
             }
             self.lengths[seq] = pos + g.len();
+            self.peaks[seq] = if pos == 0 { g.len() } else { self.peaks[seq].max(pos + g.len()) };
             groups.push(first);
             entries.extend(g.iter().map(|(t, row)| [t.id, t.seq, t.pos, *row, first, count, 0, 0]));
         }

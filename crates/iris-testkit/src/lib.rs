@@ -609,6 +609,7 @@ fn example_model(path: &Path, seed: u64, format: Format, sizes: [usize; 6]) -> R
         "architectures": [EXAMPLE_ARCHITECTURE], "vocab_size": vocab, "hidden_size": width, "intermediate_size": ffn,
         "num_hidden_layers": layers, "num_attention_heads": heads, "num_key_value_heads": kv_heads,
         "rms_norm_eps": 1e-5, "rope_theta": 10000.0, "eos_token_id": 257,
+        "max_position_embeddings": 8192,
     });
     let plan = ExampleDecoder.plan(&config)?;
     let tokenizer = byte_tokenizer().to_string();

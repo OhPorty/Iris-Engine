@@ -416,3 +416,60 @@ fn mistakes_are_reported() {
         assert_eq!(m.forward(&[ok], None).unwrap().len(), 1);
     })
 }
+
+/// Models with convolutions only keep their recent history. Cutting a long sequence back must either give what
+/// starting over would, or be refused.
+#[test]
+fn long_sequences_can_be_cut_back() {
+    on_gpu(|| {
+        let mut b = PlanBuilder::new(301);
+        let x = b.embed("embed", 64);
+        let h = b.conv(x, "conv", 7, 3);
+        let x = b.add(x, h);
+        let a = blocks::RotaryAttention {
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 32,
+            theta: 1e4,
+            window: Some(50),
+            ..Default::default()
+        };
+        let h = blocks::rotary_attention(&mut b, x, "attn", &a);
+        let x = b.add(x, h);
+        let x = b.outputs(x);
+        let logits = b.linear(x, "embed", 301);
+        let conv = b.finish(logits).unwrap();
+        assert!(conv.rewindable());
+        let file = Temp::new("cut");
+        random_weights(&conv, &file.0, Format::Q8, 5).unwrap();
+        let store = Store::open(&file.0).unwrap();
+        for gpu in gpus() {
+            let opt = Options { seqs: 4, ctx: 16384, precision: Precision::Precise, ..Default::default() };
+            let mut m = GpuModel::load(&gpu, conv.clone(), &store, opt).unwrap();
+            let tokens = |seq, range: std::ops::Range<usize>, salt: usize| -> Vec<Token> {
+                let end = range.end;
+                range
+                    .map(|p| Token { id: ((p * 31 + salt) % 301) as u32, seq, pos: p as u32, logits: p + 40 >= end })
+                    .collect()
+            };
+            m.forward(&tokens(0, 0..9000, 0), None).unwrap();
+            assert!(m.can_cut(0, 5000) && !m.can_cut(0, 4800));
+            assert!(m.forward(&tokens(0, 4800..4900, 9), None).is_err(), "history that is gone was used");
+            assert!(m.copy_state(0, 1, 4800, None).is_err() && m.save_state(0, 4800, None).is_err());
+            // The same by copying, by saving, and in place.
+            m.copy_state(0, 1, 5000, None).unwrap();
+            let saved = m.save_state(0, 5000, None).unwrap();
+            m.load_state(2, 5000, None, &saved).unwrap();
+            m.forward(&tokens(3, 0..5000, 0), None).unwrap();
+            let want = m.forward(&tokens(3, 5000..5100, 9), None).unwrap();
+            for seq in [1usize, 2, 0] {
+                assert!(!m.can_cut(seq, 4800), "copies must remember what they lost");
+                let got = m.forward(&tokens(seq as u32, 5000..5100, 9), None).unwrap();
+                assert!(difference(&want, &got) < EXACT_LIMIT, "sequence {seq}: {}", difference(&want, &got));
+            }
+            // Starting over is always possible.
+            m.forward(&tokens(0, 0..100, 0), None).unwrap();
+            assert!(m.can_cut(0, 1));
+        }
+    })
+}

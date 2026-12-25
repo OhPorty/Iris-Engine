@@ -1,6 +1,7 @@
 //! Runs the whole engine on a tiny random model.
 use iris_runtime::{
     Config, Done, Engine, ErrorCode, Event, Level, Precision, Prompt, Reason, Registry, Request, Running, State,
+    context, set_context,
 };
 use iris_testkit::{
     EXAMPLE_ARCHITECTURE, ExampleCombined, ExampleDecoder, ExampleEngram, ExampleHybrid, ExampleMoe, TempDir,
@@ -372,4 +373,64 @@ fn models_too_large_for_vram_still_work() {
     assert_eq!(text, want);
     let m = &e.status().unwrap()[0];
     assert!(m.spilled > 0 && m.spilled < m.bytes, "{} of {} bytes spilled", m.spilled, m.bytes);
+}
+
+#[test]
+fn context_sizes_are_set_per_model() {
+    let (d, e) = with_model(|_| {});
+    tiny_model(&d.0.join("other.iris"), 8).unwrap();
+    let config = Config { models: d.0.clone(), ctx: 512, ..Default::default() };
+    let set = |ctx, seqs| set_context(&registry(), &config, "tiny", ctx, seqs).unwrap();
+    let long = "word ".repeat(300);
+    let refused = |model: &str| {
+        let r = e.generate(request(&long, 5, json!({ "model": model })), |_| {});
+        r.err().map(|e| e.code)
+    };
+    assert_eq!(refused("tiny"), Some(ErrorCode::TooLong));
+    let short = run(&e, request("The mine creaked.", 9, letters())).0;
+    // Picked up without a restart, by this model only.
+    set(Some(2048), Some(3));
+    assert_eq!(run(&e, request(&long, 5, letters())).1.prompt_tokens, 1500);
+    let m = e.status().unwrap().into_iter().find(|m| m.name == "tiny").unwrap();
+    assert_eq!((m.ctx, m.seqs), (Some(2048), Some(3)));
+    assert_eq!(refused("other"), Some(ErrorCode::TooLong));
+    assert_eq!(run(&e, request("The mine creaked.", 9, letters())).0, short);
+    // Never more than the model's maximum, however it was set. Changing one setting keeps the other.
+    let c = set(Some(1 << 20), None);
+    assert_eq!((c.ctx, c.max, c.seqs, c.own), (8192, Some(8192), 3, true));
+    std::fs::write(d.0.join("tiny.settings.json"), r#"{"ctx": 999999}"#).unwrap();
+    assert_eq!(context(&registry(), &config, "tiny").unwrap().ctx, 8192);
+    assert_eq!(run(&e, request(&long, 5, letters())).1.output_tokens, 5);
+    let c = set(None, None);
+    assert_eq!((c.ctx, c.seqs, c.own), (512, 8, false));
+    assert_eq!(refused("tiny"), Some(ErrorCode::TooLong));
+    // A default above the maximum is lowered too.
+    let big = Config { ctx: 32768, ..config.clone() };
+    assert_eq!(context(&registry(), &big, "tiny").unwrap().ctx, 8192);
+    assert!(set_context(&registry(), &config, "nope", Some(4096), None).is_err());
+}
+
+/// The context size asked for is kept; how many run at once gives way.
+#[test]
+fn fewer_requests_run_at_once_if_memory_is_short() {
+    let (d, e) = with_model(|c| c.ctx = 8192);
+    let each = context(&registry(), &Config { models: d.0.clone(), ..Default::default() }, "tiny").unwrap().bytes;
+    drop(e);
+    let weights = std::fs::metadata(d.0.join("tiny.iris")).unwrap().len();
+    let mb = (weights as f32 + each as f32 * 3.0) / 1048576.0 + 8.0;
+    let e = start(&d, |c| (c.ctx, c.seqs, c.vram_mb) = (8192, 64, Some(mb)));
+    let all: Vec<_> = (0..12).map(|i| send(&e, request(&format!("Case {i}."), 8, letters()))).collect();
+    for (_r, rx) in &all {
+        assert_eq!(wait(rx).unwrap().1.output_tokens, 8);
+    }
+    let m = &e.status().unwrap()[0];
+    assert_eq!(m.ctx, Some(8192));
+    assert!((1..64).contains(&m.seqs.unwrap()), "{:?}", m.seqs);
+    assert_eq!(m.spilled, 0, "weights should stay in VRAM");
+    drop(all);
+    drop(e);
+    let e = start(&d, |c| (c.ctx, c.vram_mb) = (8192, Some(each as f32 / 2097152.0)));
+    let (_r, rx) = send(&e, request("Too big.", 5, letters()));
+    assert_eq!(wait(&rx).unwrap_err(), ErrorCode::Internal);
+    assert!(e.status().unwrap()[0].error.as_ref().unwrap().contains("a context of 8192 tokens"));
 }

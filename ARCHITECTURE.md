@@ -74,8 +74,8 @@ its own, next to Iris, with a `main` that registers it and calls `iris_server::m
 What a sequence carries between steps comes in three kinds, each kept per loop pass:
 
 - **Attention:** keys and values of every token, in 16 bits. Can be cut back to any earlier token.
-- **Convolution:** recent inputs. All positions are kept in models that can be cut back, otherwise only what the
-  convolution can still reach.
+- **Convolution:** recent inputs. Models that can be cut back keep what the convolution can reach plus
+  4,096 positions, so a conversation can drop up to that many tokens; otherwise only what it can still reach is kept.
 - **Recurrent:** a fixed amount of numbers rewritten at every token, as in linear attention.
 
 A model with recurrent state can only continue from exactly where a sequence is. The engine therefore reuses a cached

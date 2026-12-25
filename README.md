@@ -122,6 +122,31 @@ With LFM3-1.7B, converted from its 8-bit GGUF file: 25.22 for those weights in t
 
 Use 8 bits if the model fits. Small models suffer more from 4 bits than large ones.
 
+## Set the context size
+
+The context is how much a model can take in and write in one request, in tokens (about ¾ of an English word each). It is
+**32k by default**, or the model's own maximum if that is lower. Set it for each model:
+
+```sh
+<your server> ctx                               # show every model's context, maximum and memory use
+<your server> ctx my-model 128k                 # use a preset
+<your server> ctx my-model --exact 50000        # use any other number
+<your server> ctx my-model max                  # as much as the model supports
+<your server> ctx my-model default              # back to the default
+<your server> ctx small large 64k --seqs 4      # several models, and at most 4 requests at once for each
+```
+
+Presets: `4k` `8k` `16k` `24k` `32k` `64k` `128k` `256k` `512k` `1024k`. 1k is 1,024 tokens, and `4096` works as well as `4k`. Use
+`all` for every model. If your server uses a config file, put it last: `ctx my-model 128k config.json`.
+
+- **A size above the model's maximum** is lowered to that maximum, with a warning. If a model doesn't state one, Iris says so and
+  uses your number.
+- **Each running request takes memory for a whole context.** `ctx` shows how much. If the GPU can't hold `seqs` of them, Iris keeps
+  the context you chose and runs fewer at once; the rest wait their turn.
+- **A running server follows by itself** once the model has nothing to do. The setting is stored next to the model, in
+  `<model>.settings.json`, so it moves with it. `ctx` in the config file changes the default for models without their own.
+- **Longer prompts take longer to read.** Bake the part that stays the same; see [PROTOCOL.md](PROTOCOL.md).
+
 ## Run a server
 
 ```sh
@@ -132,12 +157,11 @@ cargo run --release -- serve config.json
 ```json
 {
   "listen": "0.0.0.0:7878",
-  "engine": { "models": "models", "cache": "cache", "seqs": 16, "ctx": 4096, "hot_idle": 60 }
+  "engine": { "models": "models", "cache": "cache", "seqs": 16, "hot_idle": 60 }
 }
 ```
 
-Every setting is optional. `seqs` is how many requests run at once, and `seqs` × `ctx` sets how much VRAM requests in
-progress take. `vram_mb` limits each model's VRAM; the rest of its weights stay in system RAM. `precision` can be `fast` or `precise`. All
+Every setting is optional. `seqs` is the most requests that run at once per model. `vram_mb` limits each model's VRAM; the rest of its weights stay in system RAM. `precision` can be `fast` or `precise`. All
 settings are documented in [`Config`](crates/iris-runtime/src/engine.rs).
 
 Iris won't listen beyond your own machine without a token. It doesn't encrypt traffic itself, so on the internet put it

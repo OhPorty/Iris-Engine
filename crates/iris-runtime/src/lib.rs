@@ -3,6 +3,7 @@
 mod convert;
 mod engine;
 mod sample;
+mod settings;
 mod text;
 
 pub use convert::convert;
@@ -11,6 +12,7 @@ pub use engine::{
     Running, State,
 };
 pub use sample::Sampling;
+pub use settings::{Context as ModelContext, context, set_context};
 pub use text::{Format, Message};
 
 use anyhow::{Context, Result};

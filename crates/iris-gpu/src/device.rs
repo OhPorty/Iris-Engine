@@ -36,7 +36,7 @@ pub struct Gpu {
     pub(crate) set_layout: vk::DescriptorSetLayout,
     pub(crate) layout: vk::PipelineLayout,
     memory: vk::PhysicalDeviceMemoryProperties,
-    max_binding: u64,
+    pub(crate) max_binding: u64,
     /// Nanoseconds per timestamp tick.
     pub(crate) tick: f64,
     /// VRAM allocated by Iris.
